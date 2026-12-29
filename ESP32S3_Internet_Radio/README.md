@@ -1,127 +1,94 @@
-# Rádio de internet ESP32-S3 — revisão 1.5
+# Rádio de internet ESP32-S3 (ES3C28P)
 
-Controle remoto via MQTT sobre a revisão 1.4, sem tocar no caminho
-de áudio validado (decoder, I2S, codec ES8311 e buffer) e mantendo
-todas as correções da 1.4.
+Rádio de internet para a placa **ESP32-S3 ES3C28P**, com tela touchscreen, áudio onboard, controle pela rede local e **controle remoto via MQTT** — a placa conecta para fora num broker na nuvem, então dá para comandar de qualquer lugar sem abrir porta no roteador.
 
-A placa conecta **para fora**, num broker MQTT na nuvem (HiveMQ
-Cloud), com TLS validado na porta 8883. Quem está fora de casa
-publica comandos no broker; a placa recebe, executa pelos mesmos
-caminhos do touch e da página web, e publica o estado de volta.
-Nada de abrir porta no roteador.
+Versão atual: **1.5.4**, compilada, gravada e testada na placa em 28/12/2026, incluindo o controle remoto (volume, próxima estação e pausa respondendo rápido).
 
-## Antes de compilar
+## O que ele faz
 
-1. Instale a biblioteca **PubSubClient** (Nick O'Leary) pelo
-   Gerenciador de Bibliotecas do Arduino IDE
-   (Ferramentas → Gerenciar Bibliotecas → buscar "PubSubClient").
-   No Visual Studio Code com Arduino, a mesma biblioteca instalada
-   pelo IDE é enxergada.
-2. Copie `secrets.example.h` para `secrets.h`, na mesma pasta do
-   `.ino`, e preencha Wi-Fi e MQTT. Não compartilhe o `secrets.h`.
-   Sem ele (ou com `MQTT_HOST` no valor de exemplo), o firmware
-   compila e o rádio funciona como na 1.4, só sem controle remoto.
+- 33 estações de rádio MP3 via HTTPS, com metadata (artista/título) na tela
+- Tela LCD ILI9341V 320×240 com touch FT6336G: player, lista de estações, barra de volume por toque, sem piscadas (atualização diferencial)
+- Áudio pelo codec onboard ES8311 + amplificador, com buffer e reconexão automática
+- Favoritos salvos na memória da placa (NVS), com modo "só favoritos"
+- LED RGB WS2812 reativo ao áudio (ritmo, graves ou rainbow)
+- Página web de controle na rede local: `http://<IP_DA_PLACA>/` (o IP aparece na tela)
+- Controle remoto via MQTT com TLS (detalhes abaixo)
+- FreeRTOS de verdade: tarefa de rede, tarefa de decodificação, tarefa do RGB e tarefa MQTT em núcleos/prioridades separados
 
-## Criar o broker gratuito no HiveMQ Cloud
+## Hardware
 
-1. Acesse `console.hivemq.cloud`, crie a conta gratuita e confirme
-   o e-mail.
-2. Crie um cluster **Serverless** (plano gratuito). Ao terminar, a
-   tela do cluster mostra o **host**, algo como
-   `abcd1234.s1.eu.hivemq.cloud`. Esse é o seu `MQTT_HOST`;
-   a porta TLS é **8883**.
-3. Em **Access Management** (ou Credentials) do cluster, crie duas
-   credenciais (usuário + senha forte):
-   - uma para a **placa** (vai no seu `secrets.h`);
-   - uma para a **Amora** (fica no cofre seguro do Muse; não
-     passe a senha pela conversa).
-4. Preencha o `secrets.h`: `MQTT_HOST`, `MQTT_PORT 8883`,
-   `MQTT_USERNAME`/`MQTT_PASSWORD` da placa e, se quiser,
-   `MQTT_TOPIC_PREFIX` (padrão `esp32-radio`).
+Placa ES3C28P (ESP32-S3 com display, touch e codec onboard). Pinagem usada pelo código:
 
-## Tópicos
+| Periférico | Pinos |
+|---|---|
+| LCD ILI9341V | CS=10, DC=46, SCK=12, MOSI=11, MISO=13, BL=45 |
+| Touch FT6336G | I2C 0x38, SDA=16, SCL=15, RST=18, INT=17 |
+| Codec ES8311 | I2C 0x18 (SDA=16, SCL=15); I2S MCLK=4, BCLK=5, WS=7, DOUT=8 |
+| Amplificador | GPIO1 (ativo em nível baixo) |
+| LED RGB WS2812 | GPIO42 |
+
+## Como compilar
+
+1. **Arduino IDE** com o pacote de placas **esp32 na versão 3.3** — a 4.0.0 removeu o driver legado `driver/i2s.h` que este código usa.
+2. Placa: **ESP32S3 Dev Module**, com **USB CDC On Boot: Enabled** (para enxergar o Serial) e **PSRAM: OPI PSRAM** ligada. Sem a PSRAM, a segunda conexão TLS (MQTT) estoura a RAM interna (`SSL - Memory allocation failed`).
+3. Bibliotecas (Gerenciador de Bibliotecas): **Adafruit GFX**, **Adafruit ILI9341**, **PubSubClient** (Nick O'Leary) e a biblioteca **Helix** que fornece `MP3DecoderHelix.h`.
+4. Copie `secrets.example.h` para `secrets.h` na mesma pasta do `.ino` e preencha seu Wi-Fi (e o MQTT, se for usar o controle remoto). **Nunca publique o `secrets.h`** — ele já está no `.gitignore`. Sem ele, o firmware compila com valores de exemplo e o rádio funciona sem controle remoto.
+5. Compile, grave e abra o Monitor Serial em **115200 baud**.
+
+## Controle remoto via MQTT
+
+A placa conecta **para fora**, num broker MQTT na nuvem com **TLS validado na porta 8883** (CA raiz embutida, sem `setInsecure()` no MQTT; NTP sincroniza o relógio antes, senão a validação do certificado falha). Quem está fora publica comandos no broker; a placa executa pelos mesmos caminhos do touch e da página web e publica o estado de volta.
+
+Use qualquer broker MQTT com TLS que permita credenciais separadas e limitadas a um prefixo de tópicos (o projeto foi testado com o MQTTY). Crie **duas credenciais**: uma para a placa (vai no seu `secrets.h`) e outra para quem comanda. Preencha `MQTT_HOST`, `MQTT_PORT 8883`, `MQTT_USERNAME`/`MQTT_PASSWORD` e, se quiser, `MQTT_TOPIC_PREFIX` (padrão `esp32-radio`).
+
+### Tópicos
 
 | Tópico | Quem publica | Conteúdo |
 |---|---|---|
-| `esp32-radio/cmd` | Amora / cliente de teste | comando em texto (abaixo) |
+| `esp32-radio/cmd` | quem comanda | comando em texto (abaixo) |
 | `esp32-radio/state` | placa | JSON do estado, **retido** |
 | `esp32-radio/availability` | placa/broker | `online` / `offline`, retido (Last Will) |
 
-⚠️ Publique comandos **sem retained**. Comando retido é
-reentregue pelo broker a cada reconexão da placa e executaria de
-novo (um `next` retido trocaria de estação a cada queda de Wi-Fi).
+⚠️ Publique comandos **sem retained**. Comando retido é reentregue a cada reconexão da placa e executaria de novo (um `next` retido trocaria de estação a cada queda de Wi-Fi).
 
-## Comandos (publicar em `esp32-radio/cmd`)
+### Comandos (publicar em `esp32-radio/cmd`)
 
-Texto simples, explícito, sem alternância cega. Inválido é
-ignorado e logado no Serial; nunca vira zero nem ação errada.
+Texto simples e explícito; repetir o mesmo comando não quebra nada. Comando inválido é ignorado e logado no Serial.
 
 | Comando | Efeito |
 |---|---|
 | `volume=0..100` | volume em % |
 | `station=1..33` | estação, 1-based como o "20 / 33" da tela |
-| `next` / `prev` | próxima/anterior (respeita modo favoritos) |
-| `play=0` / `play=1` | pausa / toca (repetir não reconecta à toa) |
+| `next` / `prev` | próxima/anterior (respeita o modo favoritos) |
+| `play=0` / `play=1` | pausa / toca |
 | `mute=0` / `mute=1` | mudo desligado/ligado |
-| `favorite=0` / `favorite=1` | desfavorita/favorita a estação atual (limite de 5 vale igual) |
+| `favorite=0` / `favorite=1` | desfavorita/favorita a estação atual |
 | `rgb=0..100` | intensidade do LED RGB |
 | `rgb_mode=0..3` | 0 desligado, 1 ritmo, 2 graves, 3 rainbow |
 | `status` | republica o estado na hora |
 
-O estado (`esp32-radio/state`) é um JSON retido com estação
-(1-based), nome, gênero, artista, título, volume, playing, muted,
-favorite, favoritesOnly, radioConnected, bufferPercent, rgbMode,
-rgbIntensity, IP local e heap livre. Publica ao conectar, quando
-algo relevante muda e a cada 15 s como heartbeat.
+O estado (`esp32-radio/state`) é um JSON retido com estação, nome, gênero, artista, título, volume, tocando/mudo/favorito, buffer, RGB, IP local e heap livre. Publica ao conectar, quando algo relevante muda e a cada 15 s como heartbeat.
 
-## Como funciona por dentro (a aula de filas)
+### Como funciona por dentro
 
-- `mqttTask` própria: núcleo 0, prioridade 1 (abaixo da
-  `networkTask`, que alimenta o áudio), stack de 16.384 bytes por
-  causa do handshake TLS. Reconexão com backoff de 5 s até 60 s,
-  só com Wi-Fi conectado e relógio sincronizado via NTP (sem hora
-  certa, a validação do certificado TLS falha).
-- O callback MQTT **nunca** chama função de UI/áudio/estado: ele
-  valida o texto e enfileira um struct numa **Queue do FreeRTOS**
-  (8 posições). O `loop()` retira da fila e aplica pelos mesmos
-  caminhos dos handlers web/touch.
-- TLS do MQTT valida o certificado do broker com a CA raiz
-  ISRG Root X1 embutida no sketch (sem `setInsecure()`; o stream
-  HTTPS continua como estava, isso é outro capítulo).
-- `clientId` único derivado do MAC; Last Will publica `offline`
-  retido se a placa cair sem avisar.
+- `mqttTask` própria no FreeRTOS (núcleo 0, prioridade abaixo da tarefa que alimenta o áudio, stack grande por causa do handshake TLS), com reconexão em backoff.
+- O callback MQTT **nunca** chama função de tela/áudio: ele valida o texto e enfileira numa **Queue do FreeRTOS**; o `loop()` retira da fila e aplica. É o padrão que mantém o áudio sem engasgos.
+- `clientId` único derivado do MAC; Last Will publica `offline` retido se a placa cair sem avisar.
 
-## Riscos e limites honestos
+## Histórico resumido
 
-- **Heap:** já existe a conexão TLS do stream HTTPS; a segunda TLS
-  do MQTT pressiona a RAM interna. O Serial loga heap livre,
-  heap mínimo e folga de stack da `mqttTask` ao conectar e a cada
-  60 s. O teste na placa precisa confirmar áudio sem engasgos com
-  o MQTT conectado, inclusive durante reconexões.
-- Esta revisão **não foi compilada nem testada na placa pela
-  Amora** (sem Arduino IDE/bibliotecas no ambiente dela). Foram
-  feitos: revisão do diff 1.4→1.5, teste unitário do parser de
-  comandos compilado isolado, balanceamento de chaves e conferência
-  de que não há credenciais nem `setInsecure()` novo no MQTT.
-- Se o broker mudar de CA raiz um dia (hoje é Let's Encrypt), o
-  certificado embutido precisa ser trocado e o firmware regravado.
+- **1.0–1.2** — Adaptação para os periféricos onboard da ES3C28P, LCD/touch, correções de áudio I2S e tela sem flicker.
+- **1.3** — Interface gráfica 2.0: novo player, barra de volume por toque, rolagem de metadata.
+- **1.4** — Pacote seguro: timeout de Wi-Fi, segredos em `secrets.h`, página web segura, validação de argumentos, favoritos com limite único.
+- **1.5** — Controle remoto via MQTT com TLS validado, fila FreeRTOS entre callback e `loop()`.
+- **1.5.1–1.5.4** — Ajustes até o controle remoto confirmado na placa (broker MQTTY, PSRAM OPI, respostas rápidas).
 
-## Teste sugerido na placa
+## Limitações honestas
 
-1. Compilar e gravar com o `secrets.h` preenchido. No Serial
-   (115200), conferir `[MQTT] Conectado em ...` e o log de heap.
-2. No cliente web do HiveMQ (ou MQTT Explorer), conectar com a
-   credencial da Amora, assinar `esp32-radio/#` e conferir
-   `availability=online` e o JSON de estado retido.
-3. Publicar (sem retained) `volume=30`, `station=20`, `next`,
-   `play=0`, `play=1`, `mute=1`, `mute=0`, `rgb_mode=3`,
-   `favorite=1` e um inválido (`volume=abc`, `station=99`):
-   conferir efeito na placa, estado republicado e o log do
-   inválido no Serial.
-4. Ouvir o áudio por alguns minutos com MQTT conectado: sem
-   engasgos? Conferir heap livre no log periódico.
-5. Desligar o roteador por 1 minuto e religar: `availability`
-   deve virar `offline` e depois `online`, o estado volta e
-   nenhum comando antigo é reexecutado.
-6. Repetir os testes da 1.4 (web, touch, favoritos) para confirmar
-   que nada regrediu.
+- O cliente HTTPS do stream de áudio usa `setInsecure()` (TLS sem validação de certificado). O MQTT, ao contrário, valida.
+- Se o broker trocar a CA raiz um dia, o certificado embutido precisa ser trocado e o firmware regravado.
+- Duas conexões TLS simultâneas (stream + MQTT) pressionam a RAM: a PSRAM OPI ligada é requisito, não enfeite. O Serial loga heap livre e folga de stack periodicamente.
+
+---
+
+Projeto pessoal do Paulo, desenvolvido em parceria com a Amora (assistente Muse). Código comentado em português, com a documentação de manutenção no cabeçalho do `.ino`.
