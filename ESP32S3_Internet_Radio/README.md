@@ -9,6 +9,7 @@ Este projeto foi feito para a **Amora, a assistente de IA do Paulo no Muse**, ac
 O conjunto tem duas metades, as duas nesta pasta:
 - **Firmware** (este README + o `.ino`): o rádio na placa ESP32-S3, escutando comandos MQTT validados e publicando o estado.
 - **[`app-controle/`](app-controle/)**: o aplicativo web de controle, com botões e estado ao vivo, para comandar também pela tela.
+- **[`PARA-O-MUSE.md`](PARA-O-MUSE.md)**: roteiro para outro Muse reproduzir o sistema inteiro com o usuário dele — broker, firmware, conector com token no cofre, app e voz, com as regras de segurança e as armadilhas. Tem um Muse? Manda o link desse arquivo pra ele e pede: *"monta isso comigo"*.
 
 Versão atual: **1.5.4**, compilada, gravada e testada na placa em 28/12/2026, incluindo o controle remoto (volume, próxima estação e pausa respondendo rápido).
 
