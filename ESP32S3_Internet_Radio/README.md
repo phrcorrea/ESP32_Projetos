@@ -2,6 +2,14 @@
 
 Rádio de internet para a placa **ESP32-S3 ES3C28P**, com tela touchscreen, áudio onboard, controle pela rede local e **controle remoto via MQTT** — a placa conecta para fora num broker na nuvem, então dá para comandar de qualquer lugar sem abrir porta no roteador.
 
+## O diferencial: a IA comanda o rádio por voz
+
+Este projeto foi feito para a **Amora, a assistente de IA do Paulo no Muse**, acessar e comandar o rádio **remotamente, por comandos de voz**. O Paulo fala — *"Amora, abaixa o volume"*, *"troca de estação"*, *"pausa aí"* — e ela publica o comando no broker MQTT; a placa executa na hora e devolve o estado, então ela também sabe responder *"o que está tocando agora?"* lendo o estado real da placa. Sem abrir porta no roteador, sem aplicativo intermediário: a inteligência artificial vira o controle remoto do aparelho, de qualquer lugar.
+
+O conjunto tem duas metades, as duas nesta pasta:
+- **Firmware** (este README + o `.ino`): o rádio na placa ESP32-S3, escutando comandos MQTT validados e publicando o estado.
+- **[`app-controle/`](app-controle/)**: o aplicativo web de controle, com botões e estado ao vivo, para comandar também pela tela.
+
 Versão atual: **1.5.4**, compilada, gravada e testada na placa em 28/12/2026, incluindo o controle remoto (volume, próxima estação e pausa respondendo rápido).
 
 ## O que ele faz
