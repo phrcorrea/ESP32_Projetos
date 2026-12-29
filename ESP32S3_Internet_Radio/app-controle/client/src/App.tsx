@@ -9,7 +9,6 @@ import {
   Pause,
   Play,
   Radio,
-  Search,
   SkipBack,
   SkipForward,
   Trash2,
@@ -27,17 +26,6 @@ import type { Actions } from "../../server/src/actions";
 const FIELDS = actionFields<typeof Actions>();
 
 type Status = ApiResponse<typeof api, "getRadioStatus">;
-
-const FAMILIES: { name: string; from: number; to: number }[] = [
-  { name: "Classic FM", from: 1, to: 3 },
-  { name: "Gold", from: 4, to: 4 },
-  { name: "Heart", from: 5, to: 11 },
-  { name: "Capital", from: 12, to: 17 },
-  { name: "Radio X", from: 18, to: 23 },
-  { name: "Smooth", from: 24, to: 30 },
-  { name: "LBC", from: 31, to: 32 },
-  { name: "Chart", from: 33, to: 33 },
-];
 
 function timeLabel(iso: string): string {
   return new Date(iso).toLocaleTimeString("pt-BR", {
@@ -158,7 +146,6 @@ export function App() {
   }, []);
 
   const [notice, setNotice] = useState("");
-  const [search, setSearch] = useState("");
   const [volumeDraft, setVolumeDraft] = useState<number | null>(null);
   const [rgbDraft, setRgbDraft] = useState<number | null>(null);
 
@@ -269,12 +256,6 @@ export function App() {
       : "";
   const volume = volumeDraft ?? effVolume ?? 0;
   const rgb = rgbDraft ?? effRgb ?? 0;
-
-  const visibleStations = useMemo(() => {
-    const all = data?.stations ?? [];
-    const q = search.trim().toLowerCase();
-    return q ? all.filter((s) => s.name.toLowerCase().includes(q)) : all;
-  }, [data, search]);
 
   const commitVolume = () => {
     if (volumeDraft !== null && volumeDraft !== effVolume) {
@@ -602,96 +583,6 @@ export function App() {
 
         {data && (
           <>
-            {/* Stations */}
-            <section aria-label="Estações" className="mt-6">
-              <div className="flex items-center justify-between gap-3">
-                <h2 className="font-[family-name:var(--font-display)] text-xl font-bold">
-                  Estações
-                </h2>
-                <div className="relative">
-                  <Search
-                    size={16}
-                    aria-hidden
-                    className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[var(--dim)]"
-                  />
-                  <input
-                    type="search"
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    placeholder="Buscar estação"
-                    aria-label="Buscar estação"
-                    className="h-11 w-44 rounded-full border border-[var(--border)] bg-[var(--surface)] pl-9 pr-3 text-base"
-                  />
-                </div>
-              </div>
-
-              {visibleStations.length === 0 && (
-                <p className="mt-4 text-[var(--dim)]">
-                  Nenhuma estação com esse nome.
-                </p>
-              )}
-
-              {FAMILIES.map((family) => {
-                const items = visibleStations.filter(
-                  (s) => s.number >= family.from && s.number <= family.to,
-                );
-                if (items.length === 0) return null;
-                return (
-                  <div key={family.name} className="mt-5">
-                    <h3 className="text-sm font-semibold uppercase tracking-wide text-[var(--dim)]">
-                      {family.name}
-                    </h3>
-                    <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      {items.map((station) => {
-                        const active = effStation === station.number;
-                        const onBoard = board?.station === station.number;
-                        const activeLabel = !active
-                          ? null
-                          : overlay && !onBoard
-                            ? "a caminho"
-                            : isLive
-                              ? playing
-                                ? "tocando"
-                                : "na placa"
-                              : board
-                                ? "última da placa"
-                                : "comandada";
-                        return (
-                          <button
-                            key={station.number}
-                            type="button"
-                            aria-pressed={active}
-                            onClick={() =>
-                              send.mutate(`station=${station.number}`)
-                            }
-                            className={`flex min-h-12 items-center gap-3 rounded-2xl border px-4 py-2 text-left ${
-                              active
-                                ? "border-[var(--amber)] bg-[var(--face)] text-[var(--amber)]"
-                                : "border-[var(--border)] bg-[var(--surface)]"
-                            }`}
-                          >
-                            <span
-                              className={`w-7 shrink-0 font-[family-name:var(--font-display)] font-bold ${
-                                active ? "text-[var(--amber)]" : "text-[var(--dim)]"
-                              }`}
-                            >
-                              {station.number}
-                            </span>
-                            <span className="font-medium">{station.name}</span>
-                            {activeLabel && (
-                              <span className="ml-auto text-xs font-semibold uppercase tracking-wide">
-                                {activeLabel}
-                              </span>
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                );
-              })}
-            </section>
-
             {/* RGB */}
             <section
               aria-label="Luz RGB"
