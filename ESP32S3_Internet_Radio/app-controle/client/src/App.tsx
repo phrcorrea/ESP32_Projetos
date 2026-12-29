@@ -138,7 +138,8 @@ export function App() {
     triggerRefresh(false);
   };
 
-  // Ticking clock for the honest "atualizado há X s" label.
+  // Ticking clock for the online pill's "atualizado há X s" and the
+  // offline last-state time.
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -367,7 +368,7 @@ export function App() {
     ? availability === "offline"
       ? `Placa offline · último estado que ela publicou · ${ageLabel} · estação ${effStation} de 33`
       : isLive
-        ? `Da placa, via MQTTY${board.genre ? ` · ${board.genre}` : ""} · ${ageLabel} · estação ${effStation} de 33`
+        ? `Da placa, via MQTTY${board.genre ? ` · ${board.genre}` : ""} · estação ${effStation} de 33`
         : `Último estado recebido da placa · ${ageLabel} · estação ${effStation} de 33`
     : effStation != null
       ? `Estação ${effStation} de 33 · último comando enviado por aqui ou pela Amora`
