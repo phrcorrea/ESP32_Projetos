@@ -20,7 +20,7 @@ A placa conecta **para fora** num broker MQTT na nuvem (TLS, porta 8883), assina
 ## Passo a passo
 
 ### 1. Broker MQTT na nuvem
-Escolha um broker com TLS (8883), credenciais separadas e restrição por prefixo de tópico. Nós testamos com o **MQTTY** (o HiveMQ Cloud não tinha mais plano gratuito no caminho que tentamos; confira o cenário atual antes de prometer gratuidade). Guie o usuário a criar a conta e as credenciais no painel — ele digita as senhas lá, nunca no chat. Anote só o host e os nomes de usuário (não as senhas).
+Escolha um broker com TLS (8883), credenciais separadas e restrição por prefixo de tópico. Nós usamos o **[MQTTY](https://mqtty.com)** — é lá que se abre a conta gratuita e se criam as credenciais no painel (o HiveMQ Cloud não tinha mais plano gratuito no caminho que tentamos; confira o cenário atual antes de prometer gratuidade). Guie o usuário a criar a conta e as credenciais no painel — ele digita as senhas lá, nunca no chat. Anote só o host e os nomes de usuário (não as senhas).
 
 ### 2. Firmware
 Use este repositório como referência (rádio ESP32-S3) ou adapte o padrão ao projeto do usuário:

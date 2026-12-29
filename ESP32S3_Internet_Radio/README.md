@@ -19,7 +19,7 @@ Hardware/pinagem e detalhes de manutenção estão no cabeçalho comentado do `.
 
 ## Controle MQTT (resumo)
 
-A placa conecta para fora num broker na nuvem, **TLS validado na porta 8883**, credenciais separadas por papel e limitadas ao prefixo:
+A placa conecta para fora num broker na nuvem (nós usamos o **[MQTTY](https://mqtty.com)**, onde a conta e as credenciais são criadas), **TLS validado na porta 8883**, credenciais separadas por papel e limitadas ao prefixo:
 
 | Tópico | Conteúdo |
 |---|---|
