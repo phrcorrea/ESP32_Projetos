@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import {
-  Check,
   Heart,
   KeyRound,
   LoaderCircle,
@@ -28,7 +27,6 @@ import type { Actions } from "../../server/src/actions";
 const FIELDS = actionFields<typeof Actions>();
 
 type Status = ApiResponse<typeof api, "getRadioStatus">;
-type CommandRow = Status["commands"][number];
 
 const FAMILIES: { name: string; from: number; to: number }[] = [
   { name: "Classic FM", from: 1, to: 3 },
@@ -46,29 +44,6 @@ function timeLabel(iso: string): string {
     hour: "2-digit",
     minute: "2-digit",
   });
-}
-
-function StatusBadge({ row }: { row: CommandRow }) {
-  if (row.status === "pending")
-    return (
-      <span className="inline-flex items-center gap-1 text-[var(--amber)]">
-        <LoaderCircle size={14} className="animate-spin" aria-hidden />
-        enviando…
-      </span>
-    );
-  if (row.status === "sent")
-    return (
-      <span className="inline-flex items-center gap-1 text-[var(--signal)]">
-        <Check size={14} aria-hidden />
-        broker aceitou
-      </span>
-    );
-  return (
-    <span className="inline-flex items-center gap-1 text-[var(--danger)]">
-      <TriangleAlert size={14} aria-hidden />
-      falhou
-    </span>
-  );
 }
 
 export function App() {
@@ -292,7 +267,6 @@ export function App() {
     board && effStation === board.station
       ? [board.artist, board.title].filter(Boolean).join(" — ")
       : "";
-  const lastCommand = data?.commands[0];
   const volume = volumeDraft ?? effVolume ?? 0;
   const rgb = rgbDraft ?? effRgb ?? 0;
 
@@ -425,7 +399,7 @@ export function App() {
         {/* Receiver faceplate */}
         <section
           aria-label="Controles do rádio"
-          className="mt-4 rounded-3xl bg-[var(--face)] px-5 pb-6 pt-6 text-[var(--face-text)] shadow-lg"
+          className="mt-4 rounded-[2rem] bg-[var(--face)] px-5 pb-6 pt-6 shadow-xl ring-1 ring-black/10 text-[var(--face-text)] shadow-lg"
         >
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[var(--face-dim)]">
             <span className="inline-flex items-center gap-2">
@@ -459,15 +433,6 @@ export function App() {
               {!board.radioConnected && <span>stream desconectado</span>}
               {board.favoritesOnly && <span>só favoritas na placa</span>}
               {overlay && <span className="text-[var(--amber)]">comando a caminho da placa…</span>}
-            </p>
-          )}
-          {lastCommand && (
-            <p className="mt-3 flex flex-wrap items-center gap-x-2 text-sm">
-              <span className="text-[var(--face-dim)]">
-                Último comando às {timeLabel(lastCommand.created_at)}:
-              </span>
-              <span className="font-medium">{lastCommand.label}</span>
-              <StatusBadge row={lastCommand} />
             </p>
           )}
           {liveProblem && (
@@ -638,9 +603,9 @@ export function App() {
         {data && (
           <>
             {/* Stations */}
-            <section aria-label="Estações" className="mt-8">
+            <section aria-label="Estações" className="mt-6">
               <div className="flex items-center justify-between gap-3">
-                <h2 className="font-[family-name:var(--font-display)] text-2xl font-bold">
+                <h2 className="font-[family-name:var(--font-display)] text-xl font-bold">
                   Estações
                 </h2>
                 <div className="relative">
@@ -803,52 +768,6 @@ export function App() {
               onRetry={retryLive}
             />
 
-            {/* History */}
-            <section aria-label="Comandos recentes" className="mt-8">
-              <h2 className="font-[family-name:var(--font-display)] text-2xl font-bold">
-                Comandos recentes
-              </h2>
-              {data.commands.length === 0 ? (
-                <p className="mt-3 text-[var(--dim)]">
-                  Nenhum comando enviado por aqui ainda. O primeiro que você
-                  tocar aparece nesta lista com o status de envio.
-                </p>
-              ) : (
-                <ul className="mt-3 divide-y divide-[var(--border)] rounded-3xl border border-[var(--border)] bg-[var(--surface)] px-4">
-                  {data.commands.map((row) => (
-                    <li
-                      key={row.id}
-                      className="flex flex-wrap items-center gap-x-3 gap-y-1 py-3"
-                    >
-                      <span className="text-sm text-[var(--dim)]">
-                        {timeLabel(row.created_at)}
-                      </span>
-                      <span className="font-medium">{row.label}</span>
-                      <span className="text-xs uppercase tracking-wide text-[var(--dim)]">
-                        {row.source === "amora" ? "Amora" : "você"}
-                      </span>
-                      <span className="ml-auto text-sm">
-                        <StatusBadge row={row} />
-                      </span>
-                      {row.status === "failed" && row.detail && (
-                        <span className="w-full text-sm text-[var(--danger)]">
-                          {row.detail}
-                        </span>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              )}
-              <p className="mt-4 text-sm leading-relaxed text-[var(--dim)]">
-                “Broker aceitou” confirma que o comando saiu daqui e chegou ao
-                MQTTY. Com o estado ao vivo ligado, o backend lê o que a
-                placa publica de verdade, relendo a cada poucos segundos — inclusive
-                o que você muda direto nela, no touch ou na página local — e
-                a tela mostra há quanto tempo foi a última leitura. Sem ele,
-                a tela mostra o último comando enviado, sem inventar o
-                estado do rádio.
-              </p>
-            </section>
           </>
         )}
       </main>
@@ -950,15 +869,25 @@ function LiveConfigSection({
           : `Leitura funcionando: última leitura às ${readingCheckedLabel ?? "—"} (há ${readingAgeSeconds ?? 0}s${readingDurationLabel ? `, ${readingDurationLabel}` : ""}). O backend relê a cada poucos segundos, uma conexão por vez e com pausa automática se o MQTTY recusar; se a tela fechar, a próxima consulta de estado relê na hora.`
         : (readingMessage ?? "Lendo o estado da placa no MQTTY…");
 
+  // Minimized by design (2026-12-29): the credential/security setup
+  // stays collapsed behind one tap; the main screen is just the radio.
+  // It only starts open when the owner still has to paste the
+  // read-only credential. The password is never shown back.
   return (
-    <section
+    <details
       aria-label="Estado ao vivo da placa"
-      className="mt-8 rounded-3xl border border-[var(--border)] bg-[var(--surface)] px-5 py-5"
+      open={!configured && isOwner}
+      className="group mt-6 rounded-3xl border border-[var(--border)] bg-[var(--surface)] px-5 py-4"
     >
-      <h2 className="flex items-center gap-2 font-[family-name:var(--font-display)] text-xl font-bold">
-        <KeyRound size={20} aria-hidden />
-        Estado ao vivo da placa
-      </h2>
+      <summary className="flex cursor-pointer list-none items-center gap-2 text-sm font-medium text-[var(--dim)] [&::-webkit-details-marker]:hidden">
+        <KeyRound size={16} aria-hidden />
+        <span>Estado ao vivo da placa</span>
+        <span className="ml-auto text-xs">
+          {configured ? "leitura ligada" : "desligado"} · toque para{" "}
+          <span className="group-open:hidden">abrir</span>
+          <span className="hidden group-open:inline">fechar</span>
+        </span>
+      </summary>
       <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
         Para o aplicativo acompanhar o que você muda direto na placa — volume,
         estação, música — o backend do Espaço lê o estado que a placa
@@ -1122,6 +1051,6 @@ function LiveConfigSection({
           {cfgNotice}
         </p>
       )}
-    </section>
+    </details>
   );
 }

@@ -5,7 +5,8 @@ Aplicativo web (Espaço no Muse) para comandar o rádio de internet ESP32-S3 de 
 ## Como funciona
 
 - **Comandos:** o app enfileira o comando (ex.: `volume=30`, `next`, `station=20`) e a Amora publica no tópico MQTT `esp32-radio/cmd` usando um token guardado no cofre do Muse. Nenhum token fica embutido no app, e o status de entrega é honesto: "na fila", "enviado" ou o erro real — nunca finge envio.
-- **Estado ao vivo:** o backend do app assina `esp32-radio/state` e `esp32-radio/availability` com uma credencial MQTT **somente leitura**, salva pelo dono dentro do próprio app (a senha nunca volta para a tela nem vai para o navegador). Assim a tela mostra estação, música, volume e online/offline reais, com leituras abaixo de 1 segundo.
+- **Estado ao vivo:** o backend do app assina `esp32-radio/state` e `esp32-radio/availability` com uma credencial MQTT **somente leitura**, salva pelo dono dentro do próprio app (a senha nunca volta para a tela nem vai para o navegador). Assim a tela mostra estação, música, volume e online/offline reais, com leituras abaixo de 1 segundo. O leitor é único no servidor — uma conexão por vez, inícios espaçados de 4 s e backoff exponencial se o broker recusar (código 3) — para nunca martelar o MQTTY.
+- **Tela simplificada (29/12/2026):** sem aba de comandos recentes; a tela principal é só o rádio (player, estações, volume, RGB) e a configuração da credencial de leitura fica minimizada, recolhida atrás de um toque no fim da página.
 - **Segurança:** credenciais separadas por papel — a placa tem a dela (no `secrets.h` do firmware), quem comanda tem outra, e a leitura do estado usa uma terceira, só de leitura, limitada ao prefixo `esp32-radio/`. Nenhuma senha está neste código; confira você mesmo: só há os campos onde o dono cola a credencial em tempo de uso.
 
 ## Estrutura

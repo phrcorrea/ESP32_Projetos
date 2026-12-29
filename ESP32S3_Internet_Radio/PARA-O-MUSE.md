@@ -43,6 +43,7 @@ Veja `app-controle/` neste repositório:
 - Botões para o usuário (reprodução, estações, volume) e ações declaradas para o Muse (ler estado, enviar comando).
 - **Nenhum token embutido no Espaço.** Comando do app entra numa fila com status honesto; quem publica é o Muse pelo conector. Se não houver caminho seguro para a credencial, fila + status honesto, nunca fingir envio.
 - Estado ao vivo: o backend do Espaço lê `state`/`availability` com a credencial **somente leitura** que o dono salva dentro do app (a senha nunca volta para a tela). Cuidado com limite de conexões do broker: uma leitura curta por vez, com ritmo e backoff — reconectar em loop derruba o acesso. Nossa leitura lenta (25–50 s) era um timer nunca cancelado segurando cada leitura por 18 s; depois da correção, abaixo de 1 s. Meça, não chute.
+- Tela enxuta: sem histórico de comandos recentes na interface e com a configuração da credencial recolhida atrás de um toque — a tela principal é só o aparelho. O leitor de estado é único no servidor (trava compartilhada entre tela e consultas), com conexões espaçadas de 4 s, `clientId` fixo e backoff exponencial ao receber recusa do broker.
 
 ### 5. Voz
 Com o conector funcionando, a voz vem de graça: o usuário pede na conversa ("troca de estação", "volume em 30", "o que está tocando?"), você traduz para o comando de texto, publica pelo helper e confirma pelo estado retido. Confirme em linguagem humana ("pronto, volume em 30, tocando a estação 20"), não com o comando cru.
