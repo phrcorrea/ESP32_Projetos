@@ -1,0 +1,48 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1798599205629,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1798599205629,
+      "tag": "0002_sensor_panel_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1798599757797,
+      "tag": "0003_history_one_per_minute_30_days",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1798599907654,
+      "tag": "0004_hourly_aggregates_3_years",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1798651412560,
+      "tag": "0005_reset_history",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1798652948793,
+      "tag": "0006_reset_history_for_new_firmware_compile",
+      "breakpoints": true
+    }
+  ]
+}

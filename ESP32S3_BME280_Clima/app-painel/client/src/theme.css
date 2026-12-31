@@ -1,0 +1,83 @@
+@import url('https://fonts.googleapis.com/css2?family=Sora:wght@400;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --text-4xl: 36px;
+  --text-4xl--line-height: 40px;
+  --text-5xl: 48px;
+  --text-5xl--line-height: 52px;
+  --font-sans: "Sora", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+}
+
+:root {
+  color-scheme: light dark;
+  --bg: #e9f2ef;
+  --surface: #f7fbfa;
+  --surface-2: #eef6f3;
+  --text: #0d262e;
+  --dim: #56737c;
+  --border: #cfdfda;
+  --accent: #b45309;
+  --on-accent: #ffffff;
+  --temp: #d97706;
+  --hum: #0284c7;
+  --press: #059669;
+  --ok: #059669;
+  --danger: #dc2626;
+  --radius: 16px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-2);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0a1e24;
+    --surface: #102b33;
+    --surface-2: #0d242c;
+    --text: #e8f2f0;
+    --dim: #8fb3ad;
+    --border: #1e3f49;
+    --accent: #f5a524;
+    --on-accent: #231303;
+    --temp: #f5a524;
+    --hum: #38bdf8;
+    --press: #34d399;
+    --ok: #34d399;
+    --danger: #f87171;
+  }
+}
+
+body {
+  font-family: var(--font-sans);
+}
+
+.num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Phone tap targets: at least 36px tall. */
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2.25rem;
+  }
+}

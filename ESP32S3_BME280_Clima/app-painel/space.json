@@ -1,0 +1,8 @@
+{
+  "description": "Painel para mostrar leituras de temperatura, umidade e pressão enviadas por um sensor BME280 ligado a uma ESP32-S3 via MQTT.",
+  "entry": "client/dist/index.html",
+  "name": "Painel do Clima ESP32",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "painel-do-clima-esp32"
+}
