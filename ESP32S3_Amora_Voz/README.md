@@ -7,8 +7,13 @@ segurar o BOOT grava nota de voz com resposta em texto na tela.
 
 Base: **SDK oficial Muse Gadgets** da Meta
 (https://github.com/meta/muse-gadget-sdk), configuração da placa
-Freenove FNK0104B, com a voz ao vivo experimental do próprio SDK e um
-comando próprio de atualização OTA (`device.update`). O histórico do
+Freenove FNK0104B, com a voz ao vivo experimental do próprio SDK,
+comando próprio de atualização OTA (`device.update`) e a identidade da
+Amora na tela: nome no topo e a gatinha em resolução cheia sobre fundo
+preto, cabecinha virando para os lados, boquinha de espera, piscar,
+estrelinhas orbitando e coraçãozinhos no toque, sem pulo. A imagem vem
+do avatar sincronizado do Muse pareado; enquanto ela não baixa, uma
+cópia embutida no firmware cobre a tela do mesmo jeito. O histórico do
 projeto está em [HISTORICO.md](HISTORICO.md) e o guia para outro Muse
 reproduzir e operar o sistema está em [PARA-O-MUSE.md](PARA-O-MUSE.md).
 
@@ -31,9 +36,10 @@ pino a pino e provada na placa:
 
 Requer **ESP-IDF v6.0.3 exato** (outras versões não são suportadas pelo
 SDK) e um clone de https://github.com/meta/muse-gadget-sdk. Aplique o
-[`ota-amora.patch`](ota-amora.patch) sobre o commit `14f8952` do SDK
-(comando `device.update` + versionamento real em `esp32/version.txt`) e
-compile **sem token**:
+[`amora-voz.patch`](amora-voz.patch) sobre o commit `14f8952` do SDK
+(comando `device.update`, identidade da Amora na tela, imagem embutida
+de reserva, amarração tolerante do avatar sincronizado e versionamento
+real em `esp32/version.txt`) e compile **sem token**:
 
 ```sh
 MUSE_CALLS=1 MUSE_SDK_TOKEN_FRAGMENT="" tools/muse/board.sh build fnk0104b
@@ -84,7 +90,9 @@ A imagem 1.1.0 em diante expõe o comando `device.update`, acionável só
 pela sessão pareada do Muse (nenhuma URL é aceita da rede): a placa baixa
 a imagem do aplicativo de uma URL HTTPS (release deste repositório),
 grava no slot de reserva, mantém pareamento/Wi-Fi e reinicia na versão
-nova. Imagem que não seja mais nova é recusada, salvo `force`. Detalhes em
+nova. Imagem que não seja mais nova é recusada, salvo `force`. Provado
+de ponta a ponta, inclusive baixando direto de asset de release do
+GitHub. Detalhes em
 [roteiros/roteiro-ota-amora.md](roteiros/roteiro-ota-amora.md).
 
 ## Limites conhecidos
@@ -100,8 +108,10 @@ nova. Imagem que não seja mais nova é recusada, salvo `force`. Detalhes em
 
 - `diagnostico/` — firmware Arduino v0.1.1 que provou microfone e
   alto-falante isolados (gravar 5 s e tocar de volta), com medições.
-- `ota-amora.patch` — a única alteração sobre o SDK oficial: comando
-  `device.update` e versionamento real.
+- `amora-voz.patch` — a alteração completa sobre o SDK oficial (8
+  arquivos): comando `device.update`, identidade da Amora na tela com
+  animação, imagem embutida de reserva, amarração tolerante do avatar
+  sincronizado e versionamento real.
 - `roteiros/` — gravação inicial, versão com voz e OTA, passo a passo.
 - `HISTORICO.md` — linha do tempo do projeto.
 - `PARA-O-MUSE.md` — guia para outro Muse reproduzir e operar.

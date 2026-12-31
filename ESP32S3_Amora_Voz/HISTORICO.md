@@ -67,19 +67,65 @@ GitHub para regravar quando quiser).
   — atualização de setup é ignorada em placa já configurada, comando
   Bluetooth só na janela de pareamento e o comando remoto existente não
   estava ligado a nada acionável.
-- Solução mínima (`ota-amora.patch`): comando próprio `device.update`,
+- Solução mínima (hoje parte do `amora-voz.patch`): comando próprio `device.update`,
   acionável só pela sessão pareada, mais versionamento real (o padrão
   `999.0.0` do SDK bloquearia qualquer atualização).
 - Imagem **1.1.0** com voz e gatilho compilada sem token (2.428.928 bytes,
   SHA-256 `f06b4075caca30f70a0041c881a762c5a056fc9c8c50c44c9e506ac1078258dc`),
   gravada pelo cabo no offset `0x20000`; placa voltou online na versão
   `1.1.0+g14f8952d.dirty` expondo o comando `device.update`.
-- **Pendente**: imagem de prova 1.1.1 publicada numa release deste
-  repositório e a primeira atualização pelo ar, com a placa voltando na
-  versão nova sem cabo. Até essa prova, o OTA está preparado, não provado.
+- Imagem de prova **1.1.1** compilada sem token (2.428.928 bytes,
+  SHA-256 `deba35fe2a397c485c69c2215635b0155515c2c7a37cdaaded0340eef3f160a9`).
+  A primeira atualização pelo ar foi disparada pela sessão pareada a
+  partir do armazenamento temporário do Muse: a placa baixou, reiniciou
+  sozinha e voltou online na 1.1.1 em cerca de um minuto, sem cabo, com
+  pareamento e Wi-Fi preservados. O dono testou a voz depois e confirmou
+  perfeita. **OTA próprio provado de ponta a ponta.**
+- A imagem 1.1.1 foi publicada na release `amora-voz-v1.1.1` deste
+  repositório, com tamanho e SHA-256 conferidos idênticos aos da imagem
+  compilada. O GitHub ficou como casa definitiva das imagens.
+
+## Identidade da Amora na tela
+
+- Prévias mostradas e aprovadas pelo dono antes de alterar: Amora em
+  fundo preto (branco fica forte demais na tela), maior resolução
+  viável, animação viva em espera — pequenos movimentos, piscar,
+  estrelinhas —, cabecinha virando para um lado e para o outro,
+  boquinha de espera e, no toque, reação do rostinho com coraçãozinhos,
+  **sem pulinhos** (o pulo do avatar padrão foi rejeitado). A prévia em
+  resolução cheia foi desenhada na própria telinha e aprovada nela.
+- Implementação **1.2.0**: avatar sincronizado do Muse pareado
+  (`CONFIG_MUSE_AVATAR_SYNC=y`, variante escura/fundo preto) desenhado
+  em 240x240, resolução cheia do canvas, com animação própria por cima
+  (inclinação da cabecinha, boquinha que abre com a voz, piscar,
+  estrelinhas, coraçãozinhos no toque, anéis por estado), fonte padrão
+  "My Muse" e nome "Amora" no topo da tela. Imagem de 2.560.000 bytes,
+  SHA-256 `be41e33813d38429b1ff52841ed298b8d3033a8a250ea6414c4a8c11cc4b4131`,
+  publicada na release `amora-voz-v1.2.0`.
+- A placa atualizou **direto da release do GitHub** e voltou online na
+  1.2.0 — primeira prova de OTA vindo de asset de release, incluindo o
+  redirecionamento de download. Nome "Amora" no topo e fonte "My Muse"
+  apareceram, mas a imagem pessoal não: continuou o bonequinho embaixo,
+  com Status "Waiting for Muse" em Settings > Avatar, Refresh sem
+  efeito e reinício sem resolver.
+- Causa raiz, achada no código: a amarração do avatar sincronizado
+  (`binding()` em `esp32/main/avatar_sync.c`) exigia a chave
+  `refresh_token` gravada e um ID de VM não vazio, que o pareamento não
+  garante — o próprio `config_is_provisioned()` aceita pareamento só com
+  `access_token` ou `auth_token`. Placa pareada e funcionando (voz/OTA
+  ok) podia ficar eternamente em "Waiting for Muse", e o Refresh não
+  fazia nada porque o download nem começava sem a amarração.
+- Correção **1.2.1**: amarração tolerante (sem `refresh_token`, cai para
+  `access_token`/`auth_token`; sem ID de VM, cai para `node_id`) e
+  imagem aprovada da Amora embutida no firmware como reserva garantida,
+  com a mesma animação por cima; quando a imagem sincronizada existir,
+  ela tem precedência. Imagem de 2.691.072 bytes,
+  SHA-256 `a5b1a48555026c5359bac1ce513f43e19e0852523efe2d27b65b4add5e5da8c0`,
+  compilada e conferida sem token. **Prova na placa ainda pendente**:
+  release `amora-voz-v1.2.1` a subir e atualização a disparar.
 
 ## Próximas etapas do desenho
 
-Identidade da Amora na tela (avatar/nome), toque na tela para falar e
-comandos próprios — uma variável por vez, cada uma com prova na placa.
-Wake word continua fora até decisão explícita.
+Toque na tela para falar e comandos próprios — uma variável por vez,
+cada uma com prova na placa. Wake word continua fora até decisão
+explícita.

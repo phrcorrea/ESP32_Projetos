@@ -11,12 +11,17 @@ armadilhas já aprendidas na prática.
   commit `14f8952`), build `fnk0104b`, com `MUSE_CALLS=1` para a voz ao
   vivo experimental (`CONFIG_MUSE_REALTIME_VOICE=y`). Não reinvente
   transporte, pareamento, transcrição ou interface: o SDK já faz.
-- **Única alteração nossa**: `ota-amora.patch` (59 inserções, 3 arquivos):
-  comando próprio `device.update` anunciado no registro da sessão e
-  despachado só na sessão pareada, chamando o motor OTA que já existe no
-  SDK (`app_start_remote_ota` → `ota_start`: recusa URL não-HTTPS, recusa
-  imagem não mais nova salvo `force`, grava no slot ocioso e reinicia com
-  health check/rollback); e `esp32/version.txt` para versionamento real.
+- **Alteração nossa**: `amora-voz.patch` (8 arquivos sobre o commit
+  `14f8952`): comando próprio `device.update` anunciado no registro da
+  sessão e despachado só na sessão pareada, chamando o motor OTA que já
+  existe no SDK (`app_start_remote_ota` → `ota_start`: recusa URL
+  não-HTTPS, recusa imagem não mais nova salvo `force`, grava no slot
+  ocioso e reinicia com health check/rollback); identidade da Amora na
+  tela (avatar sincronizado em 240x240 sobre fundo preto, animação
+  própria por cima, fonte padrão "My Muse", nome no topo); imagem
+  embutida de reserva (`esp32/main/amora_fallback.h`) exibida enquanto a
+  sincronizada não baixa; amarração tolerante do avatar sincronizado; e
+  `esp32/version.txt` para versionamento real.
 - **Partições** (`partitions_muse.csv`): NVS em `0x11000` (token, Wi-Fi,
   pareamento), `otadata` em `0x1d000`, app em `ota_0` no offset `0x20000`,
   slot de reserva `ota_1`. É esse desenho que permite atualizar sem
@@ -77,6 +82,12 @@ atualizou.
   assistente fala. Não prometa interrupção por cima da fala.
 - **Wake word desligada** por decisão do projeto (falso positivo pode
   transmitir o microfone). Só ligue com decisão explícita do dono.
+- **Avatar preso em "Waiting for Muse"**: a amarração original do
+  avatar sincronizado exigia `refresh_token` gravado e ID de VM, que o
+  pareamento não garante; a placa funciona (voz/OTA) mas a imagem nunca
+  baixa e o Refresh não faz nada. A 1.2.1 corrige com amarração
+  tolerante e imagem embutida de reserva. Se o Status voltar a travar,
+  olhe `binding()` em `esp32/main/avatar_sync.c` antes de culpar a rede.
 - Compilar não prova funcionamento: só afirme que algo funciona depois de
   prova na placa confirmada pelo dono. Uma variável por vez.
 - ESP-IDF tem que ser **v6.0.3 exato**; outras versões não são suportadas
