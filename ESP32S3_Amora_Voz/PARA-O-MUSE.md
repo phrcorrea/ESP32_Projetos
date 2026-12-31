@@ -1,0 +1,83 @@
+# Para o Muse — como reproduzir e operar este terminal de voz
+
+Guia para outro Muse montar, gravar e operar o terminal de voz da Amora
+numa ES3C28P/FNK0104B. Leia o [README.md](README.md) primeiro; aqui ficam
+a arquitetura, o caminho seguro das credenciais, os comandos e as
+armadilhas já aprendidas na prática.
+
+## Arquitetura
+
+- **Firmware**: SDK oficial Muse Gadgets (https://github.com/meta/muse-gadget-sdk,
+  commit `14f8952`), build `fnk0104b`, com `MUSE_CALLS=1` para a voz ao
+  vivo experimental (`CONFIG_MUSE_REALTIME_VOICE=y`). Não reinvente
+  transporte, pareamento, transcrição ou interface: o SDK já faz.
+- **Única alteração nossa**: `ota-amora.patch` (59 inserções, 3 arquivos):
+  comando próprio `device.update` anunciado no registro da sessão e
+  despachado só na sessão pareada, chamando o motor OTA que já existe no
+  SDK (`app_start_remote_ota` → `ota_start`: recusa URL não-HTTPS, recusa
+  imagem não mais nova salvo `force`, grava no slot ocioso e reinicia com
+  health check/rollback); e `esp32/version.txt` para versionamento real.
+- **Partições** (`partitions_muse.csv`): NVS em `0x11000` (token, Wi-Fi,
+  pareamento), `otadata` em `0x1d000`, app em `ota_0` no offset `0x20000`,
+  slot de reserva `ota_1`. É esse desenho que permite atualizar sem
+  perder o pareamento.
+- **Servidor/MQTT próprios**: só plano B, se o SDK reprovar em prova
+  objetiva. Não construa antes de precisar.
+
+## Credenciais — caminho seguro
+
+- O token SDK é gerado pelo dono da conta em https://gadgets.muse.ai
+  (Account > SDK tokens) e provisionado **direto na placa** pelo console
+  serial. **Nunca peça, receba, cole ou registre o valor** — nem na
+  conversa, nem em arquivo, nem em imagem. Builds sempre sem token
+  (`MUSE_SDK_TOKEN_FRAGMENT=""`, conferindo `CONFIG_GADGET_SDK_TOKEN=""`
+  no sdkconfig gerado).
+- Imagem com token não se compartilha. Antes de entregar qualquer imagem,
+  confira que não há token no formato real (`mgst_` + 43 caracteres) e
+  reporte tamanho e SHA-256.
+- Token vazado: revogar em gadgets.muse.ai, gerar outro e provisionar de
+  novo pelo serial (o token gravado na NVS tem precedência sobre o do
+  build). Trocar o token de aparelho já pareado exige parear de novo.
+- Pareamento comunitário não tem verificação de fabricante: configurar em
+  rede confiável. O túnel de rede local do SDK é acesso maior — use
+  sabendo disso.
+
+## Comandos do aparelho
+
+Com a placa pareada e online, ela expõe (além dos padrões do SDK):
+`device.discover`, `device.guide`, `device.health`,
+`display.draw_file`/`display.draw_url` (tela 240x320; esconde o avatar
+até `display.show_animation`, toque ou botão de falar),
+`display.show_animation`, `net.forward` (túnel de rede local) e
+`sound.play` (MP3 no alto-falante). A partir da 1.1.0, também
+**`device.update`** (`url` HTTPS obrigatória, `force` opcional): sucesso
+significa que a atualização começou — a placa sai do ar e volta na versão
+nova; confirme a versão no registro do aparelho antes de afirmar que
+atualizou.
+
+## Armadilhas aprendidas
+
+- **Monitor Serial em "No Line Ending"** faz o provisionamento do token
+  falhar em silêncio. Fim de linha tem que ser **nova linha (LF)**, 115200,
+  linha `>sdk_token=` + token sem espaços; a resposta é `@sdk_token ok`.
+- **No Windows do dono, `py` não existe** e `python` já apontou para um
+  Python sem esptool. Use `python -m esptool` (instale o esptool nesse
+  Python se faltar) ou o `esptool.exe` do Arduino IDE. Nunca sugira `py`
+  sem confirmar que existe.
+- **Atualizar gravando só o app no offset `0x20000`** preserva NVS
+  (token/Wi-Fi/pareamento). Imagem mesclada do offset 0 apaga o
+  pareamento — só na primeira gravação.
+- **Versão `999.0.0`** é o padrão do build do SDK e bloqueia o OTA (a
+  imagem nova nunca é "mais nova"). Use versionamento real
+  (`esp32/version.txt`) e suba a versão a cada imagem.
+- **Voz falada não é o padrão do SDK**: sem `MUSE_CALLS=1`, segurar o
+  BOOT transcreve e responde só em texto na tela — isso é o comportamento
+  stock, não defeito. Toque rápido no BOOT é que inicia a chamada de voz.
+- **Sem cancelamento de eco** nesta placa, o microfone fecha enquanto a
+  assistente fala. Não prometa interrupção por cima da fala.
+- **Wake word desligada** por decisão do projeto (falso positivo pode
+  transmitir o microfone). Só ligue com decisão explícita do dono.
+- Compilar não prova funcionamento: só afirme que algo funciona depois de
+  prova na placa confirmada pelo dono. Uma variável por vez.
+- ESP-IDF tem que ser **v6.0.3 exato**; outras versões não são suportadas
+  pelo SDK. Limite o paralelismo do build em máquina pequena.
