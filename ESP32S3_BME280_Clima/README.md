@@ -78,6 +78,14 @@ especificação acima serve; o que quebra montagem é tensão errada
 
 ![Diagrama de ligação](docs/img/diagrama-ligacao.svg)
 
+![Foto real da montagem na protoboard](docs/img/montagem-real.svg)
+
+*Foto real da montagem, da esquerda para a direita: ESP32-S3
+N16R8 (USB conectado), OLED SSD1306 no centro mostrando
+temperatura, umidade e pressão, LDR com o resistor de 10 kΩ logo
+acima/à direita do OLED e o módulo BME280 roxo à direita, longe
+do calor da placa.*
+
 | Ligação | Vai para |
 |---|---|
 | BME280 VIN/VCC, OLED VCC | **3V3** |
@@ -100,7 +108,7 @@ com o rádio. Pressão perto de 920–935 hPa é normal em São Paulo
 ESP32S3_BME280_MQTT/   firmware v1.6.0 (.ino, config.h, secrets.example.h)
 app-painel/            código-fonte do Painel do Clima (Espaço no Muse)
 docs/detalhes-tecnicos.md  MQTT, comandos, OTA, NVS, segurança, LED
-docs/img/              diagrama, captura do painel, simulação do OLED
+docs/img/              diagrama, foto da montagem, captura do painel, simulação do OLED
 PARA-O-MUSE.md         guia para outro Muse reproduzir e operar
 ```
 
