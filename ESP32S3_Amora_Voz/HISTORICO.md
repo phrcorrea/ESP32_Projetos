@@ -117,12 +117,37 @@ GitHub para regravar quando quiser).
   fazia nada porque o download nem começava sem a amarração.
 - Correção **1.2.1**: amarração tolerante (sem `refresh_token`, cai para
   `access_token`/`auth_token`; sem ID de VM, cai para `node_id`) e
-  imagem aprovada da Amora embutida no firmware como reserva garantida,
-  com a mesma animação por cima; quando a imagem sincronizada existir,
-  ela tem precedência. Imagem de 2.691.072 bytes,
+  imagem embutida no firmware como reserva garantida, com a mesma
+  animação por cima; quando a imagem sincronizada existisse, ela teria
+  precedência. Imagem de 2.691.072 bytes,
   SHA-256 `a5b1a48555026c5359bac1ce513f43e19e0852523efe2d27b65b4add5e5da8c0`,
+  publicada na release `amora-voz-v1.2.1`; a placa atualizou pelo ar
+  direto dessa release e voltou online na 1.2.1.
+- Prova visual da 1.2.1 reprovada pelo dono: apareceu um avatar antigo
+  desatualizado (camiseta com flores de verão), "todo deformadão", com
+  a piscada fora do lugar — olho não sincronizado com as pálpebras — e
+  uma parte da orelhinha parada quando a cabeça mexia. Pedido dele:
+  diminuir um pouquinho a gata para a animação ficar mais precisa.
+- Três furos encontrados: (1) a amarração tolerante destravou o
+  download, mas o servidor entrega o avatar sincronizado desatualizado
+  e ele tinha precedência sobre a embutida; (2) a própria imagem
+  embutida da 1.2.1 também era o avatar antigo de camisa florida, não
+  a Amora aprovada — por isso o overlay deformava; (3) a geometria do
+  rosto (pálpebras, boquinha, região da cabeça) estava fora das
+  frações reais da imagem aprovada, e a região rotacionada não cobria
+  as orelhas inteiras.
+- Correção **1.2.2**: imagem embutida regenerada do avatar aprovado
+  (fundo preto, cachecol de cobra), desenhada a 88% do canvas com
+  margem; precedência da embutida com a constante
+  `AMORA_EMBEDDED_FIRST` (a sincronizada nunca cobre; pôr 0 volta à
+  sincronizada quando o servidor servir o avatar atual); geometria dos
+  olhos, da boquinha e da elipse da cabeça medida na imagem, cobrindo
+  as orelhas inteiras na rotação. Prévia da piscada gerada e conferida
+  visualmente, pálpebras sobre os dois olhos. Imagem de 2.691.072
+  bytes, SHA-256
+  `a8c99841fd9dd7865ae3b52ddb7215216fde33f1113993dc3f90d91a20d26d6a`,
   compilada e conferida sem token. **Prova na placa ainda pendente**:
-  release `amora-voz-v1.2.1` a subir e atualização a disparar.
+  release `amora-voz-v1.2.2` a subir e atualização a disparar.
 
 ## Próximas etapas do desenho
 

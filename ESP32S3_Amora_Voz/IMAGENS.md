@@ -13,7 +13,8 @@ repositório; aqui vai o inventário com tamanho e SHA-256.
 | `muse-gadget-fnk0104b-voz-ota-v1.1.0-sem-token-2026-12-31.bin` | Versão 1.1.0: voz + comando `device.update` (OTA próprio) | 2.428.928 | `f06b4075caca30f70a0041c881a762c5a056fc9c8c50c44c9e506ac1078258dc` |
 | `muse-gadget-fnk0104b-voz-ota-v1.1.1-sem-token-2026-12-31.bin` | Versão 1.1.1: prova do OTA (idêntica à 1.1.0 exceto a versão); release `amora-voz-v1.1.1` | 2.428.928 | `deba35fe2a397c485c69c2215635b0155515c2c7a37cdaaded0340eef3f160a9` |
 | `muse-gadget-fnk0104b-voz-ota-amora-v1.2.0-sem-token-2026-12-31.bin` | Versão 1.2.0: identidade da Amora na tela (avatar sincronizado + animação); release `amora-voz-v1.2.0` | 2.560.000 | `be41e33813d38429b1ff52841ed298b8d3033a8a250ea6414c4a8c11cc4b4131` |
-| `muse-gadget-fnk0104b-voz-ota-amora-v1.2.1-sem-token-2026-12-31.bin` | Versão 1.2.1: correção do avatar preso em "Waiting for Muse" (amarração tolerante + imagem embutida de reserva); release `amora-voz-v1.2.1` a subir | 2.691.072 | `a5b1a48555026c5359bac1ce513f43e19e0852523efe2d27b65b4add5e5da8c0` |
+| `muse-gadget-fnk0104b-voz-ota-amora-v1.2.1-sem-token-2026-12-31.bin` | Versão 1.2.1: correção do avatar preso em "Waiting for Muse" (amarração tolerante + imagem embutida de reserva); release `amora-voz-v1.2.1` | 2.691.072 | `a5b1a48555026c5359bac1ce513f43e19e0852523efe2d27b65b4add5e5da8c0` |
+| `muse-gadget-fnk0104b-voz-ota-amora-v1.2.2-sem-token-2026-12-31.bin` | Versão 1.2.2: imagem embutida regenerada da Amora aprovada a 88% do canvas, com precedência sobre a sincronizada desatualizada e geometria do rosto medida; release `amora-voz-v1.2.2` a subir | 2.691.072 | `a8c99841fd9dd7865ae3b52ddb7215216fde33f1113993dc3f90d91a20d26d6a` |
 
 Versionamento: a partir da 1.1.0, a versão é real e numerada
 (`esp32/version.txt`, via `amora-voz.patch`); o descritor da imagem

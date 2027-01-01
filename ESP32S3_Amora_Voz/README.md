@@ -9,11 +9,13 @@ Base: **SDK oficial Muse Gadgets** da Meta
 (https://github.com/meta/muse-gadget-sdk), configuração da placa
 Freenove FNK0104B, com a voz ao vivo experimental do próprio SDK,
 comando próprio de atualização OTA (`device.update`) e a identidade da
-Amora na tela: nome no topo e a gatinha em resolução cheia sobre fundo
-preto, cabecinha virando para os lados, boquinha de espera, piscar,
-estrelinhas orbitando e coraçãozinhos no toque, sem pulo. A imagem vem
-do avatar sincronizado do Muse pareado; enquanto ela não baixa, uma
-cópia embutida no firmware cobre a tela do mesmo jeito. O histórico do
+Amora na tela: nome no topo e a gatinha sobre fundo preto, cabecinha
+virando para os lados com as orelhas inteiras acompanhando, boquinha de
+espera, piscar, estrelinhas orbitando e coraçãozinhos no toque, sem
+pulo. A imagem aprovada vai embutida no firmware, desenhada a 88% do
+canvas com margem para a animação ficar precisa, e tem precedência
+sobre o avatar sincronizado (que o servidor entregava desatualizado).
+O histórico do
 projeto está em [HISTORICO.md](HISTORICO.md) e o guia para outro Muse
 reproduzir e operar o sistema está em [PARA-O-MUSE.md](PARA-O-MUSE.md).
 
@@ -38,8 +40,8 @@ Requer **ESP-IDF v6.0.3 exato** (outras versões não são suportadas pelo
 SDK) e um clone de https://github.com/meta/muse-gadget-sdk. Aplique o
 [`amora-voz.patch`](amora-voz.patch) sobre o commit `14f8952` do SDK
 (comando `device.update`, identidade da Amora na tela, imagem embutida
-de reserva, amarração tolerante do avatar sincronizado e versionamento
-real em `esp32/version.txt`) e compile **sem token**:
+com precedência sobre a sincronizada, amarração tolerante do avatar e
+versionamento real em `esp32/version.txt`) e compile **sem token**:
 
 ```sh
 MUSE_CALLS=1 MUSE_SDK_TOKEN_FRAGMENT="" tools/muse/board.sh build fnk0104b
@@ -110,8 +112,8 @@ GitHub. Detalhes em
   alto-falante isolados (gravar 5 s e tocar de volta), com medições.
 - `amora-voz.patch` — a alteração completa sobre o SDK oficial (8
   arquivos): comando `device.update`, identidade da Amora na tela com
-  animação, imagem embutida de reserva, amarração tolerante do avatar
-  sincronizado e versionamento real.
+  animação, imagem embutida com precedência, amarração tolerante do
+  avatar sincronizado e versionamento real.
 - `roteiros/` — gravação inicial, versão com voz e OTA, passo a passo.
 - `HISTORICO.md` — linha do tempo do projeto.
 - `PARA-O-MUSE.md` — guia para outro Muse reproduzir e operar.

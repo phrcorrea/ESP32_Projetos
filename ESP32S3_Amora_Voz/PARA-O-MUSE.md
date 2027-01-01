@@ -17,11 +17,13 @@ armadilhas já aprendidas na prática.
   existe no SDK (`app_start_remote_ota` → `ota_start`: recusa URL
   não-HTTPS, recusa imagem não mais nova salvo `force`, grava no slot
   ocioso e reinicia com health check/rollback); identidade da Amora na
-  tela (avatar sincronizado em 240x240 sobre fundo preto, animação
-  própria por cima, fonte padrão "My Muse", nome no topo); imagem
-  embutida de reserva (`esp32/main/amora_fallback.h`) exibida enquanto a
-  sincronizada não baixa; amarração tolerante do avatar sincronizado; e
-  `esp32/version.txt` para versionamento real.
+  tela (imagem aprovada embutida em `esp32/main/amora_fallback.h`,
+  desenhada a 88% do canvas de 240x240 sobre fundo preto com margem,
+  animação própria por cima, fonte padrão "My Muse", nome no topo);
+  precedência da embutida sobre a sincronizada
+  (`AMORA_EMBEDDED_FIRST` em `esp32/main/avatar_sync.c`); amarração
+  tolerante do avatar sincronizado; e `esp32/version.txt` para
+  versionamento real.
 - **Partições** (`partitions_muse.csv`): NVS em `0x11000` (token, Wi-Fi,
   pareamento), `otadata` em `0x1d000`, app em `ota_0` no offset `0x20000`,
   slot de reserva `ota_1`. É esse desenho que permite atualizar sem
@@ -88,6 +90,15 @@ atualizou.
   baixa e o Refresh não faz nada. A 1.2.1 corrige com amarração
   tolerante e imagem embutida de reserva. Se o Status voltar a travar,
   olhe `binding()` em `esp32/main/avatar_sync.c` antes de culpar a rede.
+- **Avatar sincronizado desatualizado**: destravado o download, o
+  servidor entregou um avatar antigo, que cobria a embutida e deformava
+  com o overlay desenhado para a Amora (piscada fora dos olhos,
+  orelhinha parada na rotação). E a embutida da 1.2.1 também era o
+  avatar antigo. A 1.2.2 regenera a embutida do avatar aprovado, a 88%
+  do canvas com margem, dá precedência a ela
+  (`AMORA_EMBEDDED_FIRST`) e mede a geometria do rosto na imagem.
+  Confira visualmente qualquer imagem embutida nova antes de compilar:
+  extraia o header para PNG e olhe.
 - Compilar não prova funcionamento: só afirme que algo funciona depois de
   prova na placa confirmada pelo dono. Uma variável por vez.
 - ESP-IDF tem que ser **v6.0.3 exato**; outras versões não são suportadas
