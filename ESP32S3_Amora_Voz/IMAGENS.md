@@ -16,7 +16,9 @@ repositório; aqui vai o inventário com tamanho e SHA-256.
 | `muse-gadget-fnk0104b-voz-ota-amora-v1.2.1-sem-token-2026-12-31.bin` | Versão 1.2.1: correção do avatar preso em "Waiting for Muse" (amarração tolerante + imagem embutida de reserva); release `amora-voz-v1.2.1` | 2.691.072 | `a5b1a48555026c5359bac1ce513f43e19e0852523efe2d27b65b4add5e5da8c0` |
 | `muse-gadget-fnk0104b-voz-ota-amora-v1.2.2-sem-token-2026-12-31.bin` | Versão 1.2.2: imagem embutida regenerada da Amora aprovada a 88% do canvas, com precedência sobre a sincronizada desatualizada e geometria do rosto medida; release `amora-voz-v1.2.2` publicada; OTA provado, placa online na 1.2.2 | 2.691.072 | `a8c99841fd9dd7865ae3b52ddb7215216fde33f1113993dc3f90d91a20d26d6a` |
 
-| `muse-gadget-fnk0104b-voz-ota-amora-v1.2.3-sem-token-2026-12-31.bin` | Versão 1.2.3: pose nova sentada de frente e identidade em duas camadas (corpo sem cabeça + cabecinha shape separado), piscada por olhos fechados e boca refinada em 12 níveis; release `amora-voz-v1.2.3` a subir | 2.822.144 | `950154e1d60faaae21de08b2b211971286fd0a63e87444a4c4d508b4167c9ce0` |
+| `muse-gadget-fnk0104b-voz-ota-amora-v1.2.3-sem-token-2026-12-31.bin` | Versão 1.2.3: pose nova sentada de frente e identidade em duas camadas (corpo sem cabeça + cabecinha shape separado), piscada por olhos fechados e boca refinada em 12 níveis; release `amora-voz-v1.2.3` publicada; OTA provado, placa online na 1.2.3, mas identidade em camadas reprovada visualmente na placa (orelha ainda com problema) | 2.822.144 | `950154e1d60faaae21de08b2b211971286fd0a63e87444a4c4d508b4167c9ce0` |
+
+| `muse-gadget-fnk0104b-voz-ota-amora-v1.2.4-sem-token-2026-12-31.bin` | Versão 1.2.4: identidade pixel-art em grade 120x120 desenhada por formas (sem foto), estados como no personagem stock, boca por nível da voz; release `amora-voz-v1.2.4` a subir | 2.560.000 | `147fe77bd80335fb55e005bf29293e2b3109e837be8dc85eb57147fe396e5aa0` |
 
 Versionamento: a partir da 1.1.0, a versão é real e numerada
 (`esp32/version.txt`, via `amora-voz.patch`); o descritor da imagem

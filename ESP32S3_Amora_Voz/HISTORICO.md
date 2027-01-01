@@ -183,9 +183,47 @@ GitHub para regravar quando quiser).
   `device.update` e precedência da embutida preservados. Imagem de
   2.822.144 bytes, SHA-256
   `950154e1d60faaae21de08b2b211971286fd0a63e87444a4c4d508b4167c9ce0`,
+  compilada e conferida sem token. A release `amora-voz-v1.2.3` foi
+  publicada, a placa atualizou pelo ar direto dela e voltou online na
+  1.2.3 — OTA provado de novo —, mas o dono **reprovou o visual na
+  placa**: o problema da orelha continuava e apareceram outros.
+  Palavras dele: inventar outra coisa, um avatar mais simples, de
+  forma bem simples e com menos problema, só para a plaquinha.
+- Estudo do avatar stock da plaquinha, a pedido dele: o personagem
+  original é 100% procedural em código (`esp32/avatar/muse_pixel.c`),
+  grade 64x64, paleta pequena por modo, máquina de estados
+  BOOT/IDLE/LISTENING/THINKING/SPEAKING/ERROR/OFF com respiração,
+  piscada, olhar, estrelinhas e coraçãozinhos. Como cada quadro nasce
+  de formas, não existe foto atrás para vazar — fantasma impossível
+  por construção. Ideia do dono: fazer de modo pixelado, mais simples
+  e mais fácil de criar os quadros.
+- Quatro prévias simples foram apresentadas (só prévia, sem versão
+  nova antes da aprovação): A desenhada lisa em vetor, B foto
+  aprovada quase parada sem rotação, C rostinho ícone e **D pixel-art
+  em grade 120x120** com paleta de 24 cores e quadros por estado como
+  no stock. O dono escolheu a **D em 2026-12-31 às 22:29**.
+- Implementação **1.2.4**: personagem desenhado por formas na grade
+  120x120 direto no firmware (`amora_pixel_cell` em `muse_ui.c`, cada
+  célula vira bloco 2x2 limpo no canvas de 240), reaproveitando
+  estados e tempos do stock: espera com respiração e olhar que
+  passeia, piscada, ouvindo/pensando/falando/erro com anéis e
+  pontinhos, boca abrindo em 12 níveis pelo nível da voz,
+  estrelinhas, coraçãozinhos no toque sem pulo, nome no topo, fundo
+  preto. Identidade da prévia: frajola sentada, faixa branca, olhos
+  verdes, coleira vermelha com medalha rosa e guizo dourado, cachecol
+  de cobra simplificado com cabecinha e linguinha. O sistema em
+  camadas de foto saiu inteiro (`amora_layers.h` e a imagem embutida
+  de reserva foram removidos; o patch caiu de ~11.900 para 589
+  linhas) e nenhuma foto é mostrada: um still 1x1 preto só mantém a
+  fonte pessoal presente para a interface tomar o caminho da Amora.
+  Voz ao vivo, `device.update` e pareamento preservados; wake word
+  desligada. Render conferido fora da placa executando o mesmo código
+  C (espera, piscada, falando, toque). Imagem de 2.560.000 bytes,
+  SHA-256
+  `147fe77bd80335fb55e005bf29293e2b3109e837be8dc85eb57147fe396e5aa0`,
   compilada e conferida sem token. **Prova na placa ainda pendente**:
-  release `amora-voz-v1.2.3` a subir e atualização a disparar; FPS,
-  visual final e boca com a voz real só a placa confirma.
+  release `amora-voz-v1.2.4` a subir e atualização a disparar; visual
+  final, FPS e boca com a voz real só a placa confirma.
 
 ## Próximas etapas do desenho
 

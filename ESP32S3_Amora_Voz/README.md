@@ -9,15 +9,15 @@ Base: **SDK oficial Muse Gadgets** da Meta
 (https://github.com/meta/muse-gadget-sdk), configuração da placa
 Freenove FNK0104B, com a voz ao vivo experimental do próprio SDK,
 comando próprio de atualização OTA (`device.update`) e a identidade da
-Amora na tela: nome no topo e a gatinha sobre fundo preto, cabecinha
-sentada de frente, cabecinha virando para os lados como peça separada
-do corpo, com as orelhas inteiras acompanhando e sem orelha fantasma
-atrás, boquinha refinada que abre com a voz, piscar, estrelinhas
-orbitando e coraçãozinhos no toque, sem pulo. A identidade vai
-embutida no firmware em duas camadas pré-renderizadas (corpo sem
-cabeça + cabecinha com alpha), desenhada a 88% do canvas com margem,
-e tem precedência sobre o avatar sincronizado (que o servidor
-entregava desatualizado).
+Amora na tela: nome no topo e a gatinha **pixel-art em grade 120x120**
+sobre fundo preto, desenhada por formas direto no firmware — como o
+personagem stock do SDK, só que mais fino e com a cara dela (frajola
+sentada, faixa branca, olhos verdes, coleira vermelha com medalha
+rosa, cachecol de cobra simplificado). Cabecinha virando para os
+lados, piscar, olhar que passeia, boquinha que abre com a voz,
+estrelinhas orbitando e coraçãozinhos no toque, sem pulo. Sem foto
+na tela: cada quadro nasce do desenho, então não existe orelha
+fantasma nem imagem sincronizada desatualizada para cobrir a Amora.
 O histórico do
 projeto está em [HISTORICO.md](HISTORICO.md) e o guia para outro Muse
 reproduzir e operar o sistema está em [PARA-O-MUSE.md](PARA-O-MUSE.md).
@@ -42,9 +42,9 @@ pino a pino e provada na placa:
 Requer **ESP-IDF v6.0.3 exato** (outras versões não são suportadas pelo
 SDK) e um clone de https://github.com/meta/muse-gadget-sdk. Aplique o
 [`amora-voz.patch`](amora-voz.patch) sobre o commit `14f8952` do SDK
-(comando `device.update`, identidade da Amora em duas camadas na tela
-com precedência sobre a sincronizada, amarração tolerante do avatar e
-versionamento real em `esp32/version.txt`) e compile **sem token**:
+(comando `device.update`, identidade pixel-art da Amora na tela,
+amarração tolerante do avatar e versionamento real em
+`esp32/version.txt`) e compile **sem token**:
 
 ```sh
 MUSE_CALLS=1 MUSE_SDK_TOKEN_FRAGMENT="" tools/muse/board.sh build fnk0104b
@@ -113,10 +113,10 @@ GitHub. Detalhes em
 
 - `diagnostico/` — firmware Arduino v0.1.1 que provou microfone e
   alto-falante isolados (gravar 5 s e tocar de volta), com medições.
-- `amora-voz.patch` — a alteração completa sobre o SDK oficial (9
-  arquivos): comando `device.update`, identidade da Amora em duas
-  camadas na tela com animação, precedência sobre a sincronizada,
-  amarração tolerante do avatar sincronizado e versionamento real.
+- `amora-voz.patch` — a alteração completa sobre o SDK oficial (7
+  arquivos): comando `device.update`, identidade pixel-art da Amora
+  em grade 120x120 desenhada por formas, amarração tolerante do
+  avatar sincronizado e versionamento real.
 - `roteiros/` — gravação inicial, versão com voz e OTA, passo a passo.
 - `HISTORICO.md` — linha do tempo do projeto.
 - `PARA-O-MUSE.md` — guia para outro Muse reproduzir e operar.

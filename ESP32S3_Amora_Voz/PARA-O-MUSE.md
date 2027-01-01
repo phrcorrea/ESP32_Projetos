@@ -11,23 +11,26 @@ armadilhas já aprendidas na prática.
   commit `14f8952`), build `fnk0104b`, com `MUSE_CALLS=1` para a voz ao
   vivo experimental (`CONFIG_MUSE_REALTIME_VOICE=y`). Não reinvente
   transporte, pareamento, transcrição ou interface: o SDK já faz.
-- **Alteração nossa**: `amora-voz.patch` (9 arquivos sobre o commit
+- **Alteração nossa**: `amora-voz.patch` (7 arquivos sobre o commit
   `14f8952`): comando próprio `device.update` anunciado no registro da
   sessão e despachado só na sessão pareada, chamando o motor OTA que já
   existe no SDK (`app_start_remote_ota` → `ota_start`: recusa URL
   não-HTTPS, recusa imagem não mais nova salvo `force`, grava no slot
   ocioso e reinicia com health check/rollback); identidade da Amora na
-  tela em duas camadas pré-renderizadas embutidas
-  (`esp32/components/muse/amora_layers.h`): pose sentada de frente,
-  cobra só no pescoço, corpo sem cabeça e cabecinha inteira como shape
-  separado com alpha girando como peça única, desenhada a 88% do
-  canvas de 240x240 sobre fundo preto com margem, piscada por variante
-  de olhos fechados, boca refinada abrindo em 12 níveis com o nível da
-  voz, fonte padrão "My Muse", nome no topo;
-  precedência da embutida sobre a sincronizada
-  (`AMORA_EMBEDDED_FIRST` em `esp32/main/avatar_sync.c`); amarração
-  tolerante do avatar sincronizado; e `esp32/version.txt` para
-  versionamento real.
+  tela **pixel-art em grade 120x120 desenhada por formas** direto no
+  firmware (`amora_pixel_cell` em `esp32/components/muse/muse_ui.c`,
+  coordenadas no espaço 240 da prévia aprovada, amostradas só nos
+  centros das células da grade — cada célula vira bloco 2x2 limpo no
+  canvas): frajola sentada, faixa branca, olhos verdes, coleira
+  vermelha com medalha rosa e guizo, cachecol de cobra simplificado,
+  fundo preto, cabecinha virando, piscada, olhar que passeia, boca
+  abrindo em 12 níveis com o nível da voz, estrelinhas, coraçãozinhos
+  no toque sem pulo, anéis/pontinhos por estado, fonte padrão
+  "My Muse", nome no topo. Nenhuma foto é mostrada: um still 1x1
+  preto em `esp32/main/avatar_sync.c` só mantém a fonte pessoal
+  presente para a interface tomar o caminho da Amora em vez do
+  personagem stock; amarração tolerante do avatar sincronizado; e
+  `esp32/version.txt` para versionamento real.
 - **Partições** (`partitions_muse.csv`): NVS em `0x11000` (token, Wi-Fi,
   pareamento), `otadata` em `0x1d000`, app em `ota_0` no offset `0x20000`,
   slot de reserva `ota_1`. É esse desenho que permite atualizar sem
@@ -103,13 +106,18 @@ atualizou.
   (`AMORA_EMBEDDED_FIRST`) e mede a geometria do rosto na imagem.
   Confira visualmente qualquer imagem embutida nova antes de compilar:
   extraia o header para PNG e olhe.
-- **Overlay elíptico sobre imagem inteira não corrige orelha**: rotacionar
-  uma elipse com feather sobre a imagem deixa a orelha original parada
-  aparecer por baixo na borda, e geometria nenhuma resolve — é o
-  processo que está errado. A 1.2.3 troca o desenho: pose sentada de
-  frente sem cobra atrás da cabeça, corpo sem cabeça e cabecinha como
-  camada separada. Mudança visual na identidade só depois de prévia
-  aprovada pelo dono, incluindo quadro desenhado na telinha da placa.
+- **Foto recortada animada não corrige orelha**: overlay elíptico com
+  feather deixa a orelha original parada aparecer por baixo na borda;
+  e nem a versão em duas camadas pré-renderizadas (1.2.3, pose sentada
+  sem cobra atrás da cabeça, cabecinha como shape separado) passou no
+  olho do dono na placa — orelha ainda com problema e outros. A saída
+  que ele escolheu entre quatro prévias foi subtrair a foto inteira:
+  personagem pixel-art desenhado por formas em grade 120x120 (1.2.4),
+  como o stock procedural do SDK (`esp32/avatar/muse_pixel.c`, grade
+  64x64), que nunca dá fantasma porque não há foto atrás para vazar.
+  Mudança visual na identidade só depois de prévia aprovada pelo dono,
+  incluindo quadro desenhado na telinha da placa; e confira o desenho
+  fora da placa executando o mesmo código de render antes de compilar.
 - Compilar não prova funcionamento: só afirme que algo funciona depois de
   prova na placa confirmada pelo dono. Uma variável por vez.
 - ESP-IDF tem que ser **v6.0.3 exato**; outras versões não são suportadas
