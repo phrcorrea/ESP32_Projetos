@@ -86,6 +86,13 @@ temperatura, umidade e pressão, LDR com o resistor de 10 kΩ logo
 acima/à direita do OLED e o módulo BME280 roxo à direita, longe
 do calor da placa.*
 
+![Foto real da montagem, segundo ângulo](docs/img/montagem-real-2.svg)
+
+*Segundo ângulo da mesma montagem, mais de frente: o LDR em pé
+com o resistor de 10 kΩ ao lado, o OLED mostrando 29,1 °C e
+63,2 %UR e o módulo GY-BME280 à direita, com os pinos
+VCC/GND/SCL/SDA/CSB/SDO legíveis.*
+
 | Ligação | Vai para |
 |---|---|
 | BME280 VIN/VCC, OLED VCC | **3V3** |
