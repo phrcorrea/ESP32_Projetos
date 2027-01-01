@@ -1,4 +1,4 @@
-# ESP32-S3 + BME280 + MQTT — v1.3.1
+# ESP32-S3 + BME280 + MQTT — v1.3.2
 
 Estação de clima doméstica: uma ESP32-S3 lê temperatura, umidade e
 pressão barométrica de um sensor BME280 e publica as leituras via
@@ -96,7 +96,7 @@ próximo vira leitura errada.
 Saída esperada no Serial:
 
 ```text
-ESP32-S3 + BME280 + MQTT/TLS v1.3.1
+ESP32-S3 + BME280 + MQTT/TLS v1.3.2
 [BME280] encontrado em I2C 0x76 (SDA=8 SCL=9)
 [OLED] encontrado em I2C 0x3C
 [BME280] 24.10 C | 58.0 %UR | 925.40 hPa | alt 763.0 m
@@ -146,7 +146,7 @@ Exemplo do JSON publicado em `esp32-clima/state`:
   "heap_free": 201000, "chip_temp_c": 36.9, "reset_reason": "poweron",
   "mqtt_reconnects": 0, "wifi_reconnects": 0, "sensor_errors": 0,
   "wifi_channel": 1, "ip": "192.168.0.10",
-  "firmware": "1.3.1", "time_valid": true, "health": "healthy",
+  "firmware": "1.3.2", "time_valid": true, "health": "healthy",
   "reading_age_s": 2, "display_on": true, "ota": "idle"
 }
 ```
@@ -245,7 +245,7 @@ Se algo falhar, o estado vira `"ota": "error"` com o motivo em
 `ota_error`, e a estação continua funcionando na versão
 anterior.
 
-Freios do OTA (v1.3.1):
+Freios do OTA (v1.3.2):
 
 - **Prazo total de 5 minutos** do início ao fim do download;
   estourou, aborta e nada muda.
@@ -306,7 +306,7 @@ credencial MQTT como uma senha da casa.
 
 ```text
 ESP32S3_BME280_MQTT/
-  ESP32S3_BME280_MQTT.ino   firmware (v1.3.1)
+  ESP32S3_BME280_MQTT.ino   firmware (v1.3.2)
   config.h                  pinos I2C, endereço do OLED, intervalo padrão, altitude
   secrets.example.h         modelo — copie para secrets.h e preencha
   .gitignore                protege o secrets.h
@@ -321,6 +321,6 @@ README.md                   este arquivo
 2. LED: vermelho → verde duas vezes → flash azul a cada 10 s.
 3. Serial mostra Wi-Fi, NTP e `[MQTT] conectado`.
 4. O estado retido aparece no MQTTY e no Painel do Clima, com
-   `"firmware": "1.3.1"`.
+   `"firmware": "1.3.2"`.
 5. Desligar o Wi-Fi faz o LED voltar ao vermelho; religar repete
    o verde duas vezes e o azul.

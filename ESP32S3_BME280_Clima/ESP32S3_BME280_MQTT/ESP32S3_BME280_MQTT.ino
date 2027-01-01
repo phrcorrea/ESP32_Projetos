@@ -1,5 +1,5 @@
 /*
-  ESP32-S3 + BME280 + OLED SSD1306 + MQTT/TLS - v1.3.1
+  ESP32-S3 + BME280 + OLED SSD1306 + MQTT/TLS - v1.3.2
 
   Estacao de clima: le temperatura, umidade e pressao barometrica
   do BME280 por I2C e publica o estado retido via MQTT/TLS para
@@ -83,7 +83,7 @@
 #error "Crie secrets.h a partir de secrets.example.h"
 #endif
 
-#define FIRMWARE_VERSION "1.3.1"
+#define FIRMWARE_VERSION "1.3.2"
 
 #ifndef MQTT_TOPIC_PREFIX
 #define MQTT_TOPIC_PREFIX "esp32-clima"
@@ -1021,7 +1021,7 @@ static void performOta(const char *url, const char *sha256) {
 
   mbedtls_sha256_context sha;
   mbedtls_sha256_init(&sha);
-  mbedtls_sha256_starts_ret(&sha, 0);  // 0 = SHA-256
+  mbedtls_sha256_starts(&sha, 0);  // 0 = SHA-256
 
   static uint8_t buffer[4096];
   WiFiClient *stream = http.getStreamPtr();
@@ -1053,7 +1053,7 @@ static void performOta(const char *url, const char *sha256) {
       continue;
     }
     lastDataMs = millis();
-    mbedtls_sha256_update_ret(&sha, buffer, (size_t)got);
+    mbedtls_sha256_update(&sha, buffer, (size_t)got);
     if (Update.write(buffer, (size_t)got) != (size_t)got) {
       Serial.print("[OTA] escrita falhou: ");
       Serial.println(Update.errorString());
@@ -1073,7 +1073,7 @@ static void performOta(const char *url, const char *sha256) {
   http.end();
 
   uint8_t digest[32];
-  mbedtls_sha256_finish_ret(&sha, digest);
+  mbedtls_sha256_finish(&sha, digest);
   mbedtls_sha256_free(&sha);
 
   Serial.printf("[OTA] heap minimo no download: %lu bytes\n",
