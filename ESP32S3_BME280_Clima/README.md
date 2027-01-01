@@ -1,10 +1,9 @@
-# ESP32-S3 + BME280 + MQTT — v1.2.1
+# ESP32-S3 + BME280 + MQTT — v1.3.1
 
 Estação de clima doméstica: uma ESP32-S3 lê temperatura, umidade e
 pressão barométrica de um sensor BME280 e publica as leituras via
 MQTT com TLS. Um painel web (Espaço **Painel do Clima ESP32** no
-Muse) lê esse estado remotamente e permite ligar/desligar
-o display da estação por voz ou botão, mostra a leitura atual e guarda
+Muse) lê esse estado remotamente, mostra a leitura atual e guarda
 o histórico — 1 medição por minuto por 30 dias e agregados por hora
 por 3 anos.
 
@@ -86,12 +85,18 @@ próximo vira leitura errada.
    - **Flash Size: 16MB**
    - **PSRAM: OPI PSRAM**
    - **USB CDC On Boot: Enabled**
+   - **Partition Scheme:** um esquema **com slots OTA**, por
+     exemplo **Default 4MB with spiffs** ou um esquema de 16MB
+     com OTA. **Huge APP não serve** (não tem partição OTA).
+     Se o binário não couber no slot do Default, use
+     **Minimal SPIFFS (1.9MB APP with OTA)**. Trocar o esquema
+     de partições exige gravar via USB.
 5. Grave e abra o Monitor Serial em **115200**.
 
 Saída esperada no Serial:
 
 ```text
-ESP32-S3 + BME280 + MQTT/TLS v1.2.1
+ESP32-S3 + BME280 + MQTT/TLS v1.3.1
 [BME280] encontrado em I2C 0x76 (SDA=8 SCL=9)
 [OLED] encontrado em I2C 0x3C
 [BME280] 24.10 C | 58.0 %UR | 925.40 hPa | alt 763.0 m
@@ -101,7 +106,7 @@ ESP32-S3 + BME280 + MQTT/TLS v1.2.1
 [MQTT] state publicado: {...}
 ```
 
-A pressão absoluta depende da altitude do local: numa cidade em altitude como São Paulo,
+A pressão absoluta depende da altitude do local: em São Paulo,
 algo perto de 920–935 hPa é plausível (bem abaixo dos 1013 hPa do
 nível do mar). A altitude publicada é só uma estimativa a partir
 da pressão; temperatura, umidade e pressão são as medições reais.
@@ -123,7 +128,7 @@ Tópicos:
 |---|---|---|
 | `esp32-clima/state` | placa → broker, **retido** | JSON com a leitura e a saúde da placa |
 | `esp32-clima/availability` | placa → broker, **retido** | `online` / `offline` (Last Will `offline`) |
-| `esp32-clima/cmd` | broker → placa, nunca retido | `status`, `interval=5..3600`, `display=on` ou `display=off` |
+| `esp32-clima/cmd` | broker → placa, nunca retido | `status`, `interval=5..3600`, `display=on`, `display=off` ou `ota=<url-https>\|<sha256-hex-64>` |
 
 A placa publica a cada **10 segundos** (ajustável pelo comando
 `interval=...`; ao reiniciar, volta para 10 s). Comandos são
@@ -141,7 +146,8 @@ Exemplo do JSON publicado em `esp32-clima/state`:
   "heap_free": 201000, "chip_temp_c": 36.9, "reset_reason": "poweron",
   "mqtt_reconnects": 0, "wifi_reconnects": 0, "sensor_errors": 0,
   "wifi_channel": 1, "ip": "192.168.0.10",
-  "firmware": "1.2.1", "time_valid": true, "health": "healthy"
+  "firmware": "1.3.1", "time_valid": true, "health": "healthy",
+  "reading_age_s": 2, "display_on": true, "ota": "idle"
 }
 ```
 
@@ -150,6 +156,16 @@ Se o sensor falhar, o JSON sai com `"sensor_ok": false` e
 `"display_on"` indica se o OLED está ligado pelo comando
 `display=on`/`display=off` (idempotente: repetir o mesmo comando
 não muda nada; ao reiniciar, o display volta ligado).
+O campo `"ota"` indica o estado da atualização remota
+(`idle`, `downloading` com `ota_progress`, ou `error` com
+`ota_error`; após uma tentativa, `ota_heap_min` traz o menor
+heap livre observado no download). O campo `"health"` é
+honesto: `healthy` só com leitura recente; durante um OTA sai
+`ota`, com leitura de mais de 60 s sai `stale`, sem relógio
+sincronizado sai `time_unsynced` e com sensor falhando sai
+`degraded`. O campo `"reading_age_s"` diz a idade real da
+medição publicada, para o painel não gravar dado congelado
+como se fosse atual.
 A exibição (OLED e painel) usa **uma casa decimal** em temperatura, umidade e pressão, compatível com a precisão real do BME280 (±0,5 °C, ±3 %UR, ±1,0 hPa). O JSON publicado mantém a resolução completa para não degradar médias e histórico.
 
 
@@ -164,25 +180,112 @@ para nunca bloquear Wi-Fi/MQTT:
 | 🔴 vermelho piscando | sem Wi-Fi (ao ligar ou se a conexão cair) |
 | 🟢 verde, duas piscadas | acabou de conectar no Wi-Fi |
 | 🔵 flash azul curto | leitura publicada com sucesso no MQTT (a cada 10 s) |
+| 🟣 roxo piscando | atualizando o firmware via OTA |
 
 ## Painel
 
-O **Painel do Clima ESP32** (Espaço no Muse, código em
-`app-painel/`) lê `esp32-clima/state` e
-`esp32-clima/availability` com a credencial guardada só no
-servidor do painel, nunca exibida e nunca embutida em código.
-Mostra a leitura atual, a tendência da pressão, o gráfico do
-histórico (janelas de 1 h, 12 h, 24 h e 7 dias, resoluções de
-1, 5, 15 min e 1 h, arrastável no tempo), a
-mínima/média/máxima do dia apontado, exportação CSV e uma seção
-recolhível com a saúde da placa. Buraco no histórico significa
-placa offline naquele trecho — o painel não interpola valores.
+O **Painel do Clima ESP32** (Espaço no Muse) lê
+`esp32-clima/state` e `esp32-clima/availability` com a
+credencial guardada só no servidor do painel, nunca exibida e
+nunca embutida em código. Mostra a leitura atual, a tendência da
+pressão, o gráfico do histórico (janelas de 1 h, 12 h, 24 h e
+7 dias, resoluções de 1, 5, 15 min e 1 h, arrastável no tempo),
+a mínima/média/máxima do dia apontado, exportação CSV e uma
+seção recolhível com a saúde da placa. Buraco no histórico
+significa placa offline naquele trecho — o painel não interpola
+valores.
 
-O painel também liga e desliga o display da estação, publicando
-`display=on`/`display=off` em `esp32-clima/cmd` (nunca retido) e
-só confirmando depois que a placa republica o estado. Os demais
-comandos (`status`, `interval=...`) podem ser publicados no
-mesmo tópico pelo painel do MQTTY, sem retained.
+O painel **não é só leitura**: ele comanda o display da estação
+pelo botão no próprio painel e por voz com a Amora
+(`display=on`/`display=off` publicados pelo servidor do painel
+em `esp32-clima/cmd`, sem retained, com confirmação pelo estado
+republicado pela placa). Os demais comandos (`status`,
+`interval=...`, `ota=...`) são publicados no tópico
+`esp32-clima/cmd`, sem retained, pelo painel do MQTTY ou por
+quem tiver a credencial do projeto.
+
+## Atualização OTA
+
+O firmware pode ser atualizado sem cabo.
+**A primeira gravação com OTA é via USB**, já com um esquema
+de partições com slots OTA (ver "Como compilar e gravar");
+depois disso, as próximas versões vão pelo ar.
+
+Para gerar uma versão nova:
+
+1. No Arduino IDE, **Sketch → Export Compiled Binary**. Use o
+   arquivo `ESP32S3_BME280_MQTT.ino.bin` gerado (não o
+   `.merged.bin`, que é para gravação completa via USB).
+2. Calcule o SHA-256 do `.bin`:
+   - Windows (PowerShell): `Get-FileHash arquivo.bin -Algorithm SHA256`
+   - Linux: `sha256sum arquivo.bin`
+   - macOS: `shasum -a 256 arquivo.bin`
+3. Hospede o `.bin` num endereço HTTPS (por exemplo, um release
+   do GitHub; a placa segue os redirects). **Atenção:** o `.bin`
+   carrega as credenciais do `secrets.h` compiladas dentro dele —
+   não publique o binário em lugar público.
+4. Publique no tópico `esp32-clima/cmd`, **sem retained**:
+
+   ```text
+   ota=https://exemplo.com/ESP32S3_BME280_MQTT.ino.bin|<sha256-hex-64>
+   ```
+
+A placa baixa o arquivo, grava na partição OTA inativa e
+calcula o SHA-256 durante o download. **Só finaliza e reinicia
+se o hash conferir** com o do comando; se não conferir, descarta
+tudo e segue na versão atual. A integridade vem do hash recebido
+pelo canal MQTT/TLS autenticado — é por isso que o download pode
+usar `setInsecure()` sem abrir mão da verificação. Sem hash
+válido, não há atualização.
+
+Durante o OTA, o LED pisca roxo, o OLED mostra
+`ATUALIZANDO FIRMWARE` com a porcentagem e o JSON de estado traz
+`"ota": "downloading"` com `ota_progress` e `"health": "ota"`.
+Se algo falhar, o estado vira `"ota": "error"` com o motivo em
+`ota_error`, e a estação continua funcionando na versão
+anterior.
+
+Freios do OTA (v1.3.1):
+
+- **Prazo total de 5 minutos** do início ao fim do download;
+  estourou, aborta e nada muda.
+- **Cooldown de 10 minutos** entre tentativas, falha ou
+  sucesso (o sucesso sobrevive ao restart via memória RTC).
+- **URL de rede local recusada**: `localhost`, `*.local`,
+  literal IPv6 e IP literal em faixa privada, loopback,
+  link-local, CGNAT ou reservada não são aceitos. Isso não
+  cobre um nome público que resolva para IP privado (DNS
+  rebinding).
+- **Segundo comando OTA** durante um download é rejeitado com
+  log e `ota_error`, sem sobrescrever URL/hash em uso; fila de
+  comandos cheia também é logada e publicada como rejeição.
+- **Heap mínimo de 80 KB** checado antes de gravar; abaixo
+  disso, aborta limpo. O menor heap do download sai no Serial
+  e em `ota_heap_min` no estado.
+
+Rollback: o firmware novo só é marcado como válido após
+**5 minutos contínuos** de operação saudável (MQTT conectado,
+leitura válida e recente, publicação ok). Atenção: o rollback
+automático só existe se o bootloader tiver sido compilado com
+`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`; no build padrão do
+Arduino-ESP32 isso **não é garantido** pelo esquema de
+partições. Para conferir, verifique a configuração do SDK do
+pacote de placas instalado (arquivo `sdkconfig` do build) ou
+teste na prática com um firmware que falhe de propósito —
+sem essa prova, trate o rollback como não existente e o cabo
+USB como o caminho de recuperação.
+
+Risco residual, declarado sem maquiagem: o `.bin` ainda
+carrega os segredos compilados (Wi-Fi e credencial MQTT) e o
+download usa `setInsecure()`, então quem interceptar o
+download lê o binário; e quem tiver a credencial MQTT do
+projeto pode comandar um OTA com o binário que quiser — o
+hash prova integridade, não autoria. A mitigação de fundo é
+tirar os segredos do binário (provisionar na NVS uma vez, via
+USB) e assinar o firmware com chave verificada na placa.
+Isso ficou fora desta versão por decisão do dono do projeto;
+até lá, hospede o `.bin` só em lugar de confiança e proteja a
+credencial MQTT como uma senha da casa.
 
 ## Segurança
 
@@ -192,21 +295,22 @@ mesmo tópico pelo painel do MQTTY, sem retained.
   embutida; sem broker público e sem porta aberta no roteador.
 - Credencial da placa limitada ao prefixo `esp32-clima`: ela não
   alcança outros projetos.
-- Comandos aceitos são apenas `status`, `interval=5..3600` e
-  `display=on`/`display=off`,
+- Comandos aceitos são apenas `status`, `interval=5..3600`,
+  `display=on`/`display=off` e `ota=<url-https>|<sha256>`,
   validados na placa e nunca retidos.
+- Risco residual conhecido do OTA: binário com segredos
+  compilados e comando OTA ao alcance de quem tiver a
+  credencial MQTT (ver "Atualização OTA").
 
 ## Estrutura do projeto
 
 ```text
 ESP32S3_BME280_MQTT/
-  ESP32S3_BME280_MQTT.ino   firmware (v1.2.1)
-  config.h                  pinos I2C, endereço do OLED, intervalo padrão
+  ESP32S3_BME280_MQTT.ino   firmware (v1.3.1)
+  config.h                  pinos I2C, endereço do OLED, intervalo padrão, altitude
   secrets.example.h         modelo — copie para secrets.h e preencha
   .gitignore                protege o secrets.h
-app-painel/                 código do Painel do Clima (Espaço no Muse)
 README.md                   este arquivo
-PARA-O-MUSE.md              guia para reproduzir o sistema com um Muse
 ```
 
 ## Conferência rápida
@@ -217,6 +321,6 @@ PARA-O-MUSE.md              guia para reproduzir o sistema com um Muse
 2. LED: vermelho → verde duas vezes → flash azul a cada 10 s.
 3. Serial mostra Wi-Fi, NTP e `[MQTT] conectado`.
 4. O estado retido aparece no MQTTY e no Painel do Clima, com
-   `"firmware": "1.2.1"`.
+   `"firmware": "1.3.1"`.
 5. Desligar o Wi-Fi faz o LED voltar ao vermelho; religar repete
    o verde duas vezes e o azul.

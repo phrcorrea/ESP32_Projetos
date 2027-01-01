@@ -31,12 +31,25 @@ aberta no roteador, sem broker público.
 |---|---|---|
 | `esp32-clima/state` | placa → broker, retido | JSON da leitura e da saúde da placa |
 | `esp32-clima/availability` | placa → broker, retido | `online`/`offline`, Last Will `offline` |
-| `esp32-clima/cmd` | broker → placa, nunca retido | `status`, `interval=5..3600`, `display=on`, `display=off` |
+| `esp32-clima/cmd` | broker → placa, nunca retido | `status`, `interval=5..3600`, `display=on`, `display=off`, `ota=<url-https>\|<sha256-hex-64>` |
 
 - Publicação a cada 10 s. Comandos explícitos, validados na placa
   e idempotentes; callback só enfileira para a tarefa MQTT.
-- TLS com CA raiz embutida, sem `setInsecure()`; NTP antes de
-  validar certificado, sem bloquear a tarefa MQTT.
+- O JSON de estado traz `health` honesto (`healthy` só com
+  leitura recente; `ota` durante atualização, `stale` com leitura
+  velha, `degraded` sem sensor, `time_unsynced` sem relógio),
+  `reading_age_s` com a idade real da leitura e o bloco `ota`
+  (`idle`/`downloading`/`error`, com progresso e erro curto).
+- TLS com CA raiz embutida no MQTT, sem `setInsecure()`; NTP
+  antes de validar certificado, sem bloquear a tarefa MQTT.
+- OTA: a placa baixa o `.bin` da URL HTTPS e só grava se o
+  SHA-256 conferir com o hash recebido pelo canal MQTT
+  autenticado; download com prazo total, cooldown entre
+  tentativas e URL de rede local recusada. O binário carrega os
+  segredos compilados: nunca hospedar em lugar público, e quem
+  tem a credencial MQTT pode comandar OTA — tratar a credencial
+  como senha da casa. Esquema de partições precisa de slots OTA
+  (Huge APP não serve); a primeira versão com OTA vai por USB.
 - Exibição com uma casa decimal; JSON e banco guardam o valor
   bruto.
 
@@ -78,3 +91,4 @@ aberta no roteador, sem broker público.
 3. Painel mostra leitura atual e histórico crescendo 1x/min.
 4. `display=off` apaga o OLED e o painel confirma pelo estado;
    `display=on` religa.
+
