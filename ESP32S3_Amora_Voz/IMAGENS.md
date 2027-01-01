@@ -1,7 +1,7 @@
 # Imagens compiladas e versionamento
 
 Todas as imagens são compiladas **sem token** (conferido: nenhum token no
-formato real) a partir do SDK oficial Muse Gadgets, commit `14f8952`,
+formato real) a partir do SDK oficial Muse Gadgets, commit `ac9724d` (até a 1.2.4, commit `14f8952`),
 build `fnk0104b`, ESP-IDF v6.0.3. As imagens ficam nas releases do
 repositório; aqui vai o inventário com tamanho e SHA-256.
 
@@ -18,9 +18,11 @@ repositório; aqui vai o inventário com tamanho e SHA-256.
 
 | `muse-gadget-fnk0104b-voz-ota-amora-v1.2.3-sem-token-2026-12-31.bin` | Versão 1.2.3: pose nova sentada de frente e identidade em duas camadas (corpo sem cabeça + cabecinha shape separado), piscada por olhos fechados e boca refinada em 12 níveis; release `amora-voz-v1.2.3` publicada; OTA provado, placa online na 1.2.3, mas identidade em camadas reprovada visualmente na placa (orelha ainda com problema) | 2.822.144 | `950154e1d60faaae21de08b2b211971286fd0a63e87444a4c4d508b4167c9ce0` |
 
-| `muse-gadget-fnk0104b-voz-ota-amora-v1.2.4-sem-token-2026-12-31.bin` | Versão 1.2.4: identidade pixel-art em grade 120x120 desenhada por formas (sem foto), estados como no personagem stock, boca por nível da voz; release `amora-voz-v1.2.4` a subir | 2.560.000 | `147fe77bd80335fb55e005bf29293e2b3109e837be8dc85eb57147fe396e5aa0` |
+| `muse-gadget-fnk0104b-voz-ota-amora-v1.2.4-sem-token-2026-12-31.bin` | Versão 1.2.4: identidade pixel-art em grade 120x120 desenhada por formas (sem foto), estados como no personagem stock, boca por nível da voz; release `amora-voz-v1.2.4` publicada; OTA provado, placa online na 1.2.4 | 2.560.000 | `147fe77bd80335fb55e005bf29293e2b3109e837be8dc85eb57147fe396e5aa0` |
 
 Versionamento: a partir da 1.1.0, a versão é real e numerada
 (`esp32/version.txt`, via `amora-voz.patch`); o descritor da imagem
 carrega a versão, visível nas Configurações da placa e no registro da
 sessão. Imagens anteriores saíam com a versão padrão do SDK.
+
+| `muse-gadget-fnk0104b-voz-ota-amora-v1.2.5-sem-token-2026-12-31.bin` | Versão 1.2.5: base do SDK atualizada para `ac9724d` (inclui #1030 tileview), identidade desenhada lisa (opção A) no lugar da pixel-art, nome "Amora" em fonte um pouquinho maior; release `amora-voz-v1.2.5` a subir | 2.560.000 | `9f8d7014055363f7cf83bc48b89e422ab374f14a3fa6b15eccf8111c413ea635` |

@@ -221,9 +221,45 @@ GitHub para regravar quando quiser).
   C (espera, piscada, falando, toque). Imagem de 2.560.000 bytes,
   SHA-256
   `147fe77bd80335fb55e005bf29293e2b3109e837be8dc85eb57147fe396e5aa0`,
-  compilada e conferida sem token. **Prova na placa ainda pendente**:
-  release `amora-voz-v1.2.4` a subir e atualização a disparar; visual
-  final, FPS e boca com a voz real só a placa confirma.
+  compilada e conferida sem token. A release `amora-voz-v1.2.4` foi
+  publicada, a placa atualizou pelo ar direto dela e voltou online na
+  1.2.4 — OTA provado de novo — e o dono conversou com ela pela voz.
+- Atualização da base do SDK, a pedido dele em 2026-12-31 às 22:51
+  (ele mandou o endereço da pasta `esp32` do SDK oficial e disse
+  "Incorpora a atualização agora"): quatro commits desde a base
+  `14f8952` até `ac9724d` — `#1030` arrastar de páginas/tileview mais
+  rápido na interface geral (`muse_ui.c`, o único com efeito possível
+  na nossa placa), `#1023` vista de leitura na Waveshare 1.75C,
+  `#1029` toque AMOLED e um commit de Linux. Patch reaplicado sem
+  nenhum conflito.
+- O dono perguntou como funciona a opção **My Avatar** ("My Muse")
+  do SDK: foto sincronizada da conta com cache (foi o caminho das
+  1.2.0/1.2.1, que entregou avatar desatualizado), pacote pixelado
+  `.mspix` instalado por USB sem recompilar (quadro fechado, sem rig
+  de olho/boca) e clipes H.264 por estado (opacos, pausam ouvindo/
+  falando sem opção extra). Ele não pediu nenhum dos três: pediu
+  trocar a Amora da plaquinha da opção D pixel-art pela **opção A
+  desenhada lisa** que tinha sido apresentada nas prévias simples
+  ("Eu queria também trocar a Amora que você acrescentou não pela
+  opção pixel art mas sim pela opção desenhada que você fez",
+  2026-12-31 às 22:55). Viu a desenhada na telinha e acrescentou:
+  manter o nome "Amora" escrito e **aumentar um pouquinho a fonte**
+  dele.
+- Implementação **1.2.5**: mesma base nova `ac9724d` (com o `#1030`),
+  Amora desenhada lisa da prévia A no lugar da pixel-art — as mesmas
+  formas da 1.2.4 amostradas por pixel no canvas de 240, com
+  antialias 2x2 só nos pixels de borda (custo parecido com o da
+  grade 120, sem blocos), respiração suave contínua, coraçãozinhos
+  lisos, cabeça como peça única girando, piscada, boca em 12 níveis,
+  estrelinhas, anéis/pontinhos por estado, fundo preto. O código da
+  grade pixel-art saiu (`amora_pixel_cell` virou `amora_shape_color`;
+  nada de amostragem por célula). Nome "Amora" no topo em fonte um
+  pouquinho maior: Montserrat 14 no layout compacto da placa, no
+  lugar da unscii 8. Voz ao vivo, `device.update`, fonte "My Muse"
+  presente e wake word desligada preservados. Render conferido fora
+  da placa executando o mesmo código C em faixas de 16 linhas como o
+  decodificador da placa (espera, piscada, falando, toque, pensando):
+  liso, sem fantasma e sem blocos. Imagem de 2.560.000 bytes, SHA-256 `9f8d7014055363f7cf83bc48b89e422ab374f14a3fa6b15eccf8111c413ea635`, compilada e conferida sem token. **Prova na placa ainda pendente**: release `amora-voz-v1.2.5` a subir e atualização a disparar; visual final, tamanho da fonte do nome, FPS e boca com a voz real só a placa confirma.
 
 ## Próximas etapas do desenho
 

@@ -9,9 +9,10 @@ Base: **SDK oficial Muse Gadgets** da Meta
 (https://github.com/meta/muse-gadget-sdk), configuração da placa
 Freenove FNK0104B, com a voz ao vivo experimental do próprio SDK,
 comando próprio de atualização OTA (`device.update`) e a identidade da
-Amora na tela: nome no topo e a gatinha **pixel-art em grade 120x120**
-sobre fundo preto, desenhada por formas direto no firmware — como o
-personagem stock do SDK, só que mais fino e com a cara dela (frajola
+Amora na tela: nome no topo (fonte um pouquinho maior) e a gatinha
+**desenhada lisa** sobre fundo preto, por formas suaves direto no
+firmware, amostradas por pixel com antialias nas bordas — como o
+personagem stock do SDK, só que liso e com a cara dela (frajola
 sentada, faixa branca, olhos verdes, coleira vermelha com medalha
 rosa, cachecol de cobra simplificado). Cabecinha virando para os
 lados, piscar, olhar que passeia, boquinha que abre com a voz,
@@ -41,8 +42,8 @@ pino a pino e provada na placa:
 
 Requer **ESP-IDF v6.0.3 exato** (outras versões não são suportadas pelo
 SDK) e um clone de https://github.com/meta/muse-gadget-sdk. Aplique o
-[`amora-voz.patch`](amora-voz.patch) sobre o commit `14f8952` do SDK
-(comando `device.update`, identidade pixel-art da Amora na tela,
+[`amora-voz.patch`](amora-voz.patch) sobre o commit `ac9724d` do SDK
+(comando `device.update`, identidade desenhada da Amora na tela,
 amarração tolerante do avatar e versionamento real em
 `esp32/version.txt`) e compile **sem token**:
 
@@ -114,8 +115,8 @@ GitHub. Detalhes em
 - `diagnostico/` — firmware Arduino v0.1.1 que provou microfone e
   alto-falante isolados (gravar 5 s e tocar de volta), com medições.
 - `amora-voz.patch` — a alteração completa sobre o SDK oficial (7
-  arquivos): comando `device.update`, identidade pixel-art da Amora
-  em grade 120x120 desenhada por formas, amarração tolerante do
+  arquivos): comando `device.update`, identidade desenhada lisa da
+  Amora por formas suaves, amarração tolerante do
   avatar sincronizado e versionamento real.
 - `roteiros/` — gravação inicial, versão com voz e OTA, passo a passo.
 - `HISTORICO.md` — linha do tempo do projeto.

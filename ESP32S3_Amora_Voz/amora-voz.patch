@@ -12,24 +12,25 @@ index ba50bd7..a4b4d44 100644
      atomic_store(&s_avatar_source, b == MUSE_AVATAR_PERSONAL ? b : MUSE_AVATAR_BUILTIN);
  #endif
 diff --git a/esp32/components/muse/muse_ui.c b/esp32/components/muse/muse_ui.c
-index a3c9155..a4472b8 100644
+index e302075..716c133 100644
 --- a/esp32/components/muse/muse_ui.c
 +++ b/esp32/components/muse/muse_ui.c
-@@ -923,6 +923,13 @@ static bool ring_behind_avatar(const muse_avatar_image_t *image);
+@@ -944,6 +944,14 @@ static bool ring_behind_avatar(const muse_avatar_image_t *image);
  static bool s_strip_behind[STRIPS];   /* once per open: the check walks the frame's edges */
  #endif
  static muse_avatar_transform_t s_avatar_transform={1000,1000,0,MUSE_AVATAR_BILINEAR};
-+/* Amora pixel-art identity (Paulo chose option D, 2026-12-31): a character
-+ * drawn from shapes on a 120x120 grid, like the stock procedural avatar but
-+ * finer -- no photo, so no ear ghost can leak. frame_tick fills this each
-+ * frame; each strip snapshots it at decoder open. */
++/* Amora drawn identity (Paulo chose option A, smooth drawn, 2026-12-31,
++ * replacing the 1.2.4 pixel-art): a character drawn from smooth shapes at
++ * full canvas resolution, like the stock procedural avatar -- no photo, so
++ * no ear ghost can leak. frame_tick fills this each frame; each strip
++ * snapshots it at decoder open. */
 +typedef struct { float t, tilt_deg, blink, happy, level, speak; int mode; } amora_anim_t;
 +static amora_anim_t s_amora_anim;
 +static amora_anim_t s_strip_amora[STRIPS];
  static float s_avatar_reaction_start=-10.0f,s_avatar_last_happy;
  static uint32_t s_avatar_happy_seq;
  static uint32_t s_avatar_revision;
-@@ -986,6 +993,7 @@ static lv_result_t muse_dec_open(lv_image_decoder_t *dec, lv_image_decoder_dsc_t
+@@ -1007,6 +1015,7 @@ static lv_result_t muse_dec_open(lv_image_decoder_t *dec, lv_image_decoder_dsc_t
  #endif
              s_strip_images[i] = display_personal_avatar();
              s_strip_transform[i] = s_avatar_transform;
@@ -37,13 +38,13 @@ index a3c9155..a4472b8 100644
  #if MUSE_RING_BACKDROP
              s_strip_behind[i] = s_strip_images[i] && ring_behind_avatar(s_strip_images[i]);
  #endif
-@@ -1124,6 +1132,289 @@ static void ring_mask(lv_draw_buf_t *buf, const muse_avatar_pixels_t *src, const
+@@ -1145,6 +1154,324 @@ static void ring_mask(lv_draw_buf_t *buf, const muse_avatar_pixels_t *src, const
  }
  #endif
  
 +
 +#if CONFIG_MUSE_AVATAR_SYNC
-+/* ---- Amora pixel-art: shapes on a 120x120 grid, strip by strip ---- */
++/* ---- Amora drawn: smooth shapes per pixel, strip by strip ---- */
 +static uint16_t amora_blend(uint16_t a, uint16_t b, int alpha /*0..255 of b*/)
 +{
 +    if (alpha <= 0) return a;
@@ -82,15 +83,28 @@ index a3c9155..a4472b8 100644
 +    }
 +    amora_px(dst, stride, x0, y0, x1, y1, cx, cy, 0xffff, alpha);
 +}
++static bool amora_in_ellipse(float x, float y, float cx, float cy, float rx, float ry);
++static bool amora_in_tri(float x, float y, float ax, float ay, float bx, float by,
++                         float cx, float cy);
 +static void amora_heart(uint16_t *dst, int stride, int x0, int y0, int x1, int y1,
 +                        int cx, int cy, int alpha)
 +{
-+    static const char *rows[6] = {".XX.XX.", "XXXXXXX", "XXXXXXX",
-+                                  ".XXXXX.", "..XXX..", "...X..."};
-+    for (int y = 0; y < 6; y++)
-+        for (int x = 0; x < 7; x++)
-+            if (rows[y][x] == 'X')
-+                amora_px(dst, stride, x0, y0, x1, y1, cx + x - 3, cy + y - 3, 0xf9b6, alpha);
++    /* Smooth heart from two lobes and a point, antialiased by coverage. */
++    for (int y = cy - 5; y <= cy + 6; y++)
++        for (int x = cx - 6; x <= cx + 6; x++) {
++            int cover = 0;
++            for (int j = 0; j < 2; j++)
++                for (int i = 0; i < 2; i++) {
++                    float px = x + 0.25f + 0.5f * i, py = y + 0.25f + 0.5f * j;
++                    if (amora_in_ellipse(px, py, cx - 2.6f, cy - 1.8f, 3.1f, 2.9f) ||
++                        amora_in_ellipse(px, py, cx + 2.6f, cy - 1.8f, 3.1f, 2.9f) ||
++                        amora_in_tri(px, py, cx - 5.2f, cy - 0.6f, cx + 5.2f, cy - 0.6f,
++                                     cx, cy + 5.6f))
++                        cover++;
++                }
++            if (cover)
++                amora_px(dst, stride, x0, y0, x1, y1, x, y, 0xf9b6, alpha * cover / 4);
++        }
 +}
 +
 +static uint16_t amora_rgb565(int r, int g, int b)
@@ -98,8 +112,8 @@ index a3c9155..a4472b8 100644
 +    return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
 +}
 +/* Geometry helpers in the preview's 240x240 coordinate space; the caller
-+ * samples them only at 120x120 cell centres, which is what makes it
-+ * pixel-art (each cell becomes a clean 2x2 block on the 240 canvas). */
++ * samples them per canvas pixel (with edge antialiasing), which is what
++ * makes the character smooth drawn (option A) instead of pixel-art. */
 +static bool amora_in_ellipse(float x, float y, float cx, float cy, float rx, float ry)
 +{
 +    float dx = (x - cx) / rx, dy = (y - cy) / ry;
@@ -128,7 +142,7 @@ index a3c9155..a4472b8 100644
 +    float dx = x - (ax + t * vx), dy = y - (ay + t * vy);
 +    return sqrtf(dx * dx + dy * dy);
 +}
-+/* Palette of the approved preview (option D). */
++/* Palette of the drawn preview (option A). */
 +#define AM_BLACK  amora_rgb565(8, 8, 10)
 +#define AM_FUR    amora_rgb565(28, 28, 34)
 +#define AM_FUR2   amora_rgb565(45, 45, 54)
@@ -140,10 +154,12 @@ index a3c9155..a4472b8 100644
 +#define AM_RED    amora_rgb565(205, 40, 45)
 +#define AM_GOLD   amora_rgb565(245, 190, 70)
 +
-+/* One grid cell of the character. (x, y) in 240-space; gaze shifts the
-+ * pupils, blink 0..1, speak 0..1 (12 levels from frame_tick). */
-+static uint16_t amora_pixel_cell(const amora_anim_t *an, float x, float y,
-+                                 float bob, float gaze_x, float gaze_y)
++/* Character colour at one point. (x, y) in 240-space; gaze shifts the
++ * pupils, blink 0..1, speak 0..1 (12 levels from frame_tick). cs/sn are
++ * the head tilt, precomputed once per strip by the caller. */
++static uint16_t amora_shape_color(const amora_anim_t *an, float x, float y,
++                                  float bob, float gaze_x, float gaze_y,
++                                  float cs, float sn)
 +{
 +    uint16_t c = AM_BLACK;
 +    float by = y - bob;
@@ -180,7 +196,6 @@ index a3c9155..a4472b8 100644
 +     * head-local coords by rotating the point back. Nothing exists behind
 +     * the ears, so nothing can stay behind -- the 1.2.3 ghost is gone by
 +     * construction, exactly like the stock procedural character. */
-+    float rad = an->tilt_deg * 0.0174533f, cs = cosf(rad), sn = sinf(rad);
 +    float dx = x - 120, dy = y - (148 + bob);
 +    float hx = 120 + dx * cs + dy * sn;
 +    float hy = 148 - dx * sn + dy * cs;
@@ -205,11 +220,12 @@ index a3c9155..a4472b8 100644
 +        float d2 = ex * ex + ey * ey;
 +        if (d2 > 0.93f && d2 <= 1.0f) c = AM_FUR2;   /* soft outline */
 +    }
-+    for (int s = -1; s <= 1; s += 2)
-+        for (int k = 0; k < 3; k++)
-+            if (amora_seg_dist(hx, hy, cx + s * 30, cy + 26 + k * 6,
-+                               cx + s * 72, cy + 20 + k * 8) < 0.9f)
-+                c = amora_rgb565(210, 210, 215);
++    if (hy > cy + 12 && hy < cy + 46 && fabsf(hx - cx) > 26)
++        for (int s = -1; s <= 1; s += 2)
++            for (int k = 0; k < 3; k++)
++                if (amora_seg_dist(hx, hy, cx + s * 30, cy + 26 + k * 6,
++                                   cx + s * 72, cy + 20 + k * 8) < 0.9f)
++                    c = amora_rgb565(210, 210, 215);
 +    if (an->happy > 0.3f)
 +        for (int s = -1; s <= 1; s += 2)
 +            if (amora_in_ellipse(hx, hy, cx + s * 30, cy + 14, 13, 7))
@@ -219,7 +235,8 @@ index a3c9155..a4472b8 100644
 +        float ex = cx + s * 30, ey = cy - 6;
 +        if (an->blink > 0.55f) {
 +            float u = fabsf(hx - ex) / 13.0f;
-+            if (u <= 1.0f && fabsf(hy - (ey - 2 + 6 * sinf(u * 3.1415927f))) < 1.8f)
++            if (u <= 1.0f && fabsf(hy - ey) < 9.0f &&
++                fabsf(hy - (ey - 2 + 6 * sinf(u * 3.1415927f))) < 1.8f)
 +                c = amora_rgb565(215, 165, 175);
 +        } else {
 +            float h = 13 * (1 - 0.75f * an->blink);
@@ -246,22 +263,25 @@ index a3c9155..a4472b8 100644
 +            c = AM_PINK;
 +    } else {
 +        float u = fabsf(hx - cx) / 11.0f;
-+        if (u <= 1.0f &&
++        if (u <= 1.0f && fabsf(hy - mouth_y) < 8.0f &&
 +            fabsf(hy - (mouth_y - 0.5f + 5.5f * sinf(u * 3.1415927f))) < 1.3f)
 +            c = amora_rgb565(60, 40, 45);
 +    }
 +    return c;
 +}
 +
-+/* Pixel-art Amora (option D, approved 2026-12-31): 120x120 grid of flat
-+ * shapes -- seated tuxedo cat, snake scarf, sparkles, hearts on tap, no
-+ * hop. States/tempos follow the stock character. */
++/* Drawn Amora (option A, chosen 2026-12-31 over the pixel-art): smooth
++ * shapes sampled per pixel -- seated tuxedo cat, snake scarf, sparkles,
++ * hearts on tap, no hop. States/tempos follow the stock character. Edge
++ * pixels (where the colour changes to a neighbour) get 2x2 supersampling,
++ * so outlines are antialiased at a fraction of full supersampling cost. */
 +static void amora_render(const amora_anim_t *an, int canvas, uint16_t *dst, int stride,
 +                         int x0, int x1, int y0, int y1)
 +{
 +    float scale = 240.0f / canvas;
-+    /* Breathing bob snapped to whole grid cells. */
-+    float bob = roundf(sinf(an->t * 1.8f) * 1.1f) * 2.0f;
++    /* Smooth breathing bob, as in the drawn preview. */
++    float bob = sinf(an->t * 1.8f) * 2.2f;
++    float rad = an->tilt_deg * 0.0174533f, cs = cosf(rad), sn = sinf(rad);
 +    /* Gaze wanders while idle (stock tempo), up while thinking. */
 +    float gaze_x = 0, gaze_y = 0;
 +    if (an->mode == MUSE_MODE_THINKING) gaze_y = -3;
@@ -270,12 +290,28 @@ index a3c9155..a4472b8 100644
 +        gaze_x = step == 1 ? -3 : step == 3 ? 3 : 0;
 +    }
 +    for (int y = y0; y <= y1; y++)
-+        for (int x = x0; x <= x1; x++) {
-+            /* Sample at the centre of the 120-grid cell this pixel is in. */
-+            float lx = (floorf((x + 0.5f) * scale / 2.0f) + 0.5f) * 2.0f;
-+            float ly = (floorf((y + 0.5f) * scale / 2.0f) + 0.5f) * 2.0f;
++        for (int x = x0; x <= x1; x++)
 +            dst[(size_t)(y - y0) * stride + (x - x0)] =
-+                amora_pixel_cell(an, lx, ly, bob, gaze_x, gaze_y);
++                amora_shape_color(an, (x + 0.5f) * scale, (y + 0.5f) * scale,
++                                  bob, gaze_x, gaze_y, cs, sn);
++    /* Antialias only edge pixels: right/down neighbours are still the
++     * original samples, so one pass cannot cascade. */
++    for (int y = y0; y <= y1; y++)
++        for (int x = x0; x <= x1; x++) {
++            uint16_t *px = &dst[(size_t)(y - y0) * stride + (x - x0)];
++            bool edge = (x < x1 && px[1] != *px) ||
++                        (y < y1 && px[stride] != *px);
++            if (!edge) continue;
++            int r = 0, g = 0, b = 0;
++            for (int j = 0; j < 2; j++)
++                for (int i = 0; i < 2; i++) {
++                    uint16_t c = amora_shape_color(
++                        an, (x + 0.25f + 0.5f * i) * scale,
++                        (y + 0.25f + 0.5f * j) * scale,
++                        bob, gaze_x, gaze_y, cs, sn);
++                    r += (c >> 11) & 31; g += (c >> 5) & 63; b += c & 31;
++                }
++            *px = (uint16_t)(((r / 4) << 11) | ((g / 4) << 5) | (b / 4));
 +        }
 +    /* Orbiting sparkles, faster while thinking (approved preview layout). */
 +    float speed = an->mode == MUSE_MODE_THINKING ? 1.15f :
@@ -327,7 +363,7 @@ index a3c9155..a4472b8 100644
  static lv_result_t muse_dec_get_area(lv_image_decoder_t *dec, lv_image_decoder_dsc_t *dsc,
                                       const lv_area_t *full, lv_area_t *area)
  {
-@@ -1156,22 +1447,9 @@ static lv_result_t muse_dec_get_area(lv_image_decoder_t *dec, lv_image_decoder_d
+@@ -1177,22 +1504,9 @@ static lv_result_t muse_dec_get_area(lv_image_decoder_t *dec, lv_image_decoder_d
  #endif
  #if CONFIG_MUSE_AVATAR_SYNC
          if (s_strips[i] == dsc->user_data && s_strip_images[i]) {
@@ -353,7 +389,28 @@ index a3c9155..a4472b8 100644
              break;
          }
  #endif
-@@ -4234,7 +4512,7 @@ static void update_chrome(float now)
+@@ -3308,7 +3622,10 @@ static void build_screen(void)
+      * more than one on the bench, the screen says which one to pick in the
+      * Muse app. update_chrome() fills it in, shortens it to the hex tail on a
+      * screen too narrow for the whole thing, and empties it once paired. */
+-    s_name_lbl = make_label(face, s_small ? &lv_font_unscii_8 : &lv_font_unscii_16, COLOR_DIM);
++    /* Amora: her name a little larger than the stock compact label
++     * (Paulo asked 2026-12-31): Montserrat 14 instead of unscii 8 on the
++     * small/tall layout, still clear of the state line above it. */
++    s_name_lbl = make_label(face, s_small ? &lv_font_montserrat_14 : &lv_font_unscii_16, COLOR_DIM);
+     /* Under the state, which a small screen draws in unscii-8 or, with accented
+      * letters, the caption font's 16 px (update_status). */
+     int state_h = lv_font_get_line_height(muse_lang_label_font(muse_lang_status("READY"), &lv_font_unscii_8));
+@@ -4396,7 +4713,7 @@ static int hint_line_w(int w, int y1, int y2);
+  * ends in dots before it gets there. */
+ static void fit_name(void)
+ {
+-    const lv_font_t *font = s_small ? &lv_font_unscii_8 : &lv_font_unscii_16;
++    const lv_font_t *font = s_small ? &lv_font_montserrat_14 : &lv_font_unscii_16;
+     int cw = lv_font_get_glyph_width(font, 'M', ' ');
+     int w = muse_board->rim_controls ? lv_obj_get_style_width(s_name_lbl, 0) : s_w;
+ #if CONFIG_MUSE_SCREEN_ROTATION
+@@ -4561,7 +4878,7 @@ static void update_chrome(float now)
  
      /* The gadget's name, until it's paired. Emptied rather than hidden: the
       * read layout unhides it on the way out. */
@@ -362,7 +419,7 @@ index a3c9155..a4472b8 100644
  #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
      if (muse_call_active()) shown = "";   /* the call's pill has its place */
  #endif
-@@ -5362,25 +5640,44 @@ static void frame_tick_body(void)
+@@ -5738,25 +6055,44 @@ static void frame_tick_body(void)
          if(pose.happy>s_avatar_last_happy+0.1f || (happy_seq!=s_avatar_happy_seq && pose.happy>0))s_avatar_reaction_start=now;
          s_avatar_happy_seq=happy_seq;
          s_avatar_last_happy=pose.happy;
@@ -484,7 +541,7 @@ index 4b3293f..285b49b 100644
      char msg[128];
      snprintf(msg, sizeof(msg), "unsupported command: %s", command);
 diff --git a/esp32/main/avatar_sync.c b/esp32/main/avatar_sync.c
-index bba99d7..8c3671e 100644
+index bba99d7..254084d 100644
 --- a/esp32/main/avatar_sync.c
 +++ b/esp32/main/avatar_sync.c
 @@ -350,17 +350,30 @@ bool avatar_sync_console(const char *line) {
@@ -492,8 +549,8 @@ index bba99d7..8c3671e 100644
  }
  
 +/* The synced still the server delivers is stale (an old summer-shirt avatar,
-+ * seen on the board 2026-12-31), and since 1.2.4 the face is the pixel-art
-+ * Amora drawn from shapes in muse_ui.c -- no photo is shown at all. This
++ * seen on the board 2026-12-31), and since 1.2.4 the face is the Amora
++ * drawn from shapes in muse_ui.c (pixel-art in 1.2.4, smooth drawn since 1.2.5) -- no photo is shown at all. This
 + * 1x1 black still only keeps the personal source "present" so the UI takes
 + * the Amora path instead of the stock character. */
 +#define AMORA_EMBEDDED_FIRST 1
@@ -581,9 +638,9 @@ index c2394ed..e945952 100644
  #if CONFIG_HOMEHUB_VOICE_SPEAKER   // a microphone-only board has no volume to set
      cJSON *volume_optional = cJSON_CreateObject();
 diff --git a/esp32/version.txt b/esp32/version.txt
-index 3eefcb9..e8ea05d 100644
+index 3eefcb9..c813fe1 100644
 --- a/esp32/version.txt
 +++ b/esp32/version.txt
 @@ -1 +1 @@
 -1.0.0
-+1.2.4
++1.2.5

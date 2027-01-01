@@ -8,25 +8,26 @@ armadilhas já aprendidas na prática.
 ## Arquitetura
 
 - **Firmware**: SDK oficial Muse Gadgets (https://github.com/meta/muse-gadget-sdk,
-  commit `14f8952`), build `fnk0104b`, com `MUSE_CALLS=1` para a voz ao
+  commit `ac9724d`), build `fnk0104b`, com `MUSE_CALLS=1` para a voz ao
   vivo experimental (`CONFIG_MUSE_REALTIME_VOICE=y`). Não reinvente
   transporte, pareamento, transcrição ou interface: o SDK já faz.
 - **Alteração nossa**: `amora-voz.patch` (7 arquivos sobre o commit
-  `14f8952`): comando próprio `device.update` anunciado no registro da
+  `ac9724d`): comando próprio `device.update` anunciado no registro da
   sessão e despachado só na sessão pareada, chamando o motor OTA que já
   existe no SDK (`app_start_remote_ota` → `ota_start`: recusa URL
   não-HTTPS, recusa imagem não mais nova salvo `force`, grava no slot
   ocioso e reinicia com health check/rollback); identidade da Amora na
-  tela **pixel-art em grade 120x120 desenhada por formas** direto no
-  firmware (`amora_pixel_cell` em `esp32/components/muse/muse_ui.c`,
-  coordenadas no espaço 240 da prévia aprovada, amostradas só nos
-  centros das células da grade — cada célula vira bloco 2x2 limpo no
-  canvas): frajola sentada, faixa branca, olhos verdes, coleira
+  tela **desenhada lisa por formas suaves** direto no firmware
+  (`amora_shape_color` em `esp32/components/muse/muse_ui.c`,
+  coordenadas no espaço 240 da prévia aprovada, amostradas por pixel
+  com antialias 2x2 só nos pixels de borda): frajola sentada, faixa
+  branca, olhos verdes, coleira
   vermelha com medalha rosa e guizo, cachecol de cobra simplificado,
   fundo preto, cabecinha virando, piscada, olhar que passeia, boca
   abrindo em 12 níveis com o nível da voz, estrelinhas, coraçãozinhos
   no toque sem pulo, anéis/pontinhos por estado, fonte padrão
-  "My Muse", nome no topo. Nenhuma foto é mostrada: um still 1x1
+  "My Muse", nome no topo em fonte um pouquinho maior (Montserrat 14
+  no layout compacto, a pedido do dono). Nenhuma foto é mostrada: um still 1x1
   preto em `esp32/main/avatar_sync.c` só mantém a fonte pessoal
   presente para a interface tomar o caminho da Amora em vez do
   personagem stock; amarração tolerante do avatar sincronizado; e
@@ -112,9 +113,11 @@ atualizou.
   sem cobra atrás da cabeça, cabecinha como shape separado) passou no
   olho do dono na placa — orelha ainda com problema e outros. A saída
   que ele escolheu entre quatro prévias foi subtrair a foto inteira:
-  personagem pixel-art desenhado por formas em grade 120x120 (1.2.4),
-  como o stock procedural do SDK (`esp32/avatar/muse_pixel.c`, grade
-  64x64), que nunca dá fantasma porque não há foto atrás para vazar.
+  personagem desenhado por formas (pixel-art em grade 120x120 na
+  1.2.4; desenhada lisa por pixel desde a 1.2.5, troca pedida pelo
+  dono), como o stock procedural do SDK (`esp32/avatar/muse_pixel.c`,
+  grade 64x64), que nunca dá fantasma porque não há foto atrás para
+  vazar.
   Mudança visual na identidade só depois de prévia aprovada pelo dono,
   incluindo quadro desenhado na telinha da placa; e confira o desenho
   fora da placa executando o mesmo código de render antes de compilar.
