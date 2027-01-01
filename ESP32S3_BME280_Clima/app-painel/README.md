@@ -1,4 +1,4 @@
-# Painel do Clima ESP32 — código do Espaço (v1.5.0)
+# Painel do Clima ESP32 — código do Espaço (v1.6.0)
 
 Código-fonte do painel web (Espaço no Muse) que acompanha a
 estação ESP32-S3 + BME280 + LDR descrita no `../README.md`.
@@ -19,8 +19,10 @@ estação ESP32-S3 + BME280 + LDR descrita no `../README.md`.
   da pressão, série de iluminação 0–100% e exportação CSV.
   Buraco no histórico é placa offline — sem interpolação.
 - Comanda a estação (só dono/agente, sem retained, confirmação
-  pelo estado republicado): display ligado/desligado, calibração
-  do LDR (escuro/claro/apagar) e atualização OTA
+  pelo estado republicado): display ligado/desligado, modo noturno
+  automático/ligado/desligado (botões no cartão Display da
+  estação, ação `setnightmode`), calibração do LDR
+  (escuro/claro/apagar) e atualização OTA
   (`updateFirmware` com URL HTTPS + SHA-256 + versão esperada,
   allowlist de hosts).
 - Saúde da placa recolhível: firmware, `health`, estado do OTA,

@@ -1,15 +1,19 @@
 // Backend MQTT client for the sensor board: reads its retained state
-// and publishes exactly three commands to esp32-clima/cmd, never
+// and publishes exactly four commands to esp32-clima/cmd, never
 // retained — display=on/off (Paulo, 2026-12-30, by voice through
 // Amora and by button in the panel), confirmed through the display_on
-// the board force-publishes after applying it (firmware v1.2.0+); and
+// the board force-publishes after applying it (firmware v1.2.0+);
 // ota=<url-https>|<sha256> (Paulo, 2027-01-01: Amora compiles,
 // generates the .bin and does the OTA fully automatically), confirmed
 // through the ota="downloading" the board publishes when the download
-// starts (firmware v1.3.2+); and light=cal_dark / light=cal_light /
+// starts (firmware v1.3.2+); light=cal_dark / light=cal_light /
 // light=cal_reset (Paulo, 2027-01-01, the LDR function that entered
 // via OTA in v1.5.0), confirmed through the light_pct /
-// light_calibrated the board republishes. No other command is ever
+// light_calibrated the board republishes; and night=auto / night=on /
+// night=off (Paulo, 2027-01-01: automatic night mode dimming the OLED
+// and silencing the publish LED when the LDR sees darkness, firmware
+// v1.6.0), confirmed through the night_mode / night_active the board
+// force-publishes after applying it. No other command is ever
 // published.
 //
 // Why here and not in the browser: the Space iframe could not complete
@@ -129,6 +133,37 @@ export const privileged = definePrivilegedContracts({
     // percentage already computed from the new calibration.
     timeoutMs: 35000,
   },
+  sendNightCommand: {
+    request: z.object({
+      username: z.string().min(1).max(128),
+      password: z.string().min(1).max(256),
+      // auto = enters night mode on its own when the calibrated LDR
+      // light stays dark, on = forced now, off = never (firmware
+      // v1.6.0+, persisted in the board's NVS).
+      mode: z.enum(["auto", "on", "off"]),
+    }),
+    response: z.object({
+      outcome: z.enum([
+        "ok",
+        "sent-unconfirmed",
+        "board-offline",
+        "unsupported-firmware",
+        "auth-error",
+        "no-permission",
+        "network-error",
+        "timeout",
+        "broker-busy",
+      ]),
+      message: z.string().max(600),
+      statePayload: z.string().max(8192).nullable(),
+      availability: z.enum(["online", "offline"]).nullable(),
+      nightMode: z.enum(["auto", "on", "off"]).nullable(),
+      nightActive: z.boolean().nullable(),
+    }),
+    // Retained wait + publish + up to 6s waiting for the state the
+    // board force-publishes right after applying the command.
+    timeoutMs: 30000,
+  },
   sendOtaCommand: {
     request: z.object({
       username: z.string().min(1).max(128),
@@ -232,8 +267,9 @@ function subscribePacket(): Buffer {
 
 // QoS 1 publish of a board command, never retained: a retained
 // display=off would re-apply on every board reconnect and fight Paulo
-// turning it back on, and a retained ota=... would re-trigger an
-// update on every reconnect.
+// turning it back on, a retained ota=... would re-trigger an update
+// on every reconnect, and a retained night=... would override the
+// mode persisted in the board's NVS on every reconnect.
 function publishCommandPacket(payload: string): Buffer {
   const body = Buffer.concat([
     encodeString(CMD_TOPIC),
@@ -255,6 +291,20 @@ function stateField(payload: string | null, field: string): unknown {
 
 function displayOnFromPayload(payload: string | null): boolean | null {
   const value = stateField(payload, "display_on");
+  return typeof value === "boolean" ? value : null;
+}
+
+function nightModeFromPayload(
+  payload: string | null,
+): "auto" | "on" | "off" | null {
+  const value = stateField(payload, "night_mode");
+  return value === "auto" || value === "on" || value === "off"
+    ? value
+    : null;
+}
+
+function nightActiveFromPayload(payload: string | null): boolean | null {
+  const value = stateField(payload, "night_active");
   return typeof value === "boolean" ? value : null;
 }
 
@@ -779,14 +829,15 @@ async function readSensorState(args: {
   });
 }
 
-// ---- Board commands: display and OTA ----
+// ---- Board commands: display, light calibration, night mode, OTA ----
 //
 // One connection, same fixed client ID and gate as the reader:
 // subscribe to state + availability, look at the retained values first
 // (an offline board never receives a non-retained command, so say so
 // instead of pretending), publish the command QoS 1, and wait for the
 // PUBACK plus the state the board republishes after applying it —
-// display_on for the display, ota="downloading" for the OTA. The
+// display_on for the display, night_mode for the night mode,
+// ota="downloading" for the OTA. The
 // per-command spec decides, from the retained state, whether to
 // publish at all (precheck) and whether a republished state confirms,
 // rejects, or completes the command (evaluate). Sent-but-unconfirmed
@@ -799,6 +850,9 @@ type DisplayResult = z.infer<
 type OtaResult = z.infer<(typeof privileged)["sendOtaCommand"]["response"]>;
 type LightResult = z.infer<
   (typeof privileged)["sendLightCommand"]["response"]
+>;
+type NightResult = z.infer<
+  (typeof privileged)["sendNightCommand"]["response"]
 >;
 
 type CommandVerdict = { outcome: string; message: string };
@@ -827,6 +881,7 @@ interface BoardCommandSpec<R> {
 
 const RETAINED_WAIT_MS = 900;
 const DISPLAY_CONFIRM_WAIT_MS = 6000;
+const NIGHT_CONFIRM_WAIT_MS = 6000;
 const OTA_CONFIRM_WAIT_MS = 20000;
 const PUBACK_WAIT_MS = 4000;
 
@@ -1318,6 +1373,68 @@ async function sendLightCommand(args: {
   });
 }
 
+async function sendNightCommand(args: {
+  username: string;
+  password: string;
+  mode: "auto" | "on" | "off";
+}): Promise<NightResult> {
+  const mode = args.mode;
+  const modeLabel =
+    mode === "auto" ? "automático" : mode === "on" ? "ligado" : "desligado";
+  const purpose = `pôr o modo noturno em ${modeLabel}`;
+  const activeLabel = (statePayload: string | null): string => {
+    const active = nightActiveFromPayload(statePayload);
+    return active === true
+      ? " Noturno ativo agora (OLED no brilho mínimo e LED de publicação apagado)."
+      : active === false
+        ? " Noturno inativo agora."
+        : "";
+  };
+  return sendBoardCommand<NightResult>(args, {
+    payload: `night=${mode}`,
+    purpose,
+    confirmWaitMs: NIGHT_CONFIRM_WAIT_MS,
+    precheck: (statePayload) => {
+      // A retained state without night_mode is firmware before
+      // v1.6.0 (the board on v1.5.0 today): it would ignore the
+      // command, so do not publish and say exactly that.
+      if (statePayload !== null && nightModeFromPayload(statePayload) === null) {
+        const firmware = stateField(statePayload, "firmware");
+        return {
+          outcome: "unsupported-firmware",
+          message: `A placa está na v${typeof firmware === "string" && firmware ? firmware : "?"} e o estado dela ainda não traz night_mode: esse firmware não tem o modo noturno (isso vem com a v1.6.0). O comando não foi enviado — aguardando a placa voltar na v1.6.0.`,
+        };
+      }
+      return null;
+    },
+    evaluate: (statePayload) =>
+      nightModeFromPayload(statePayload) === mode
+        ? {
+            outcome: "ok",
+            message:
+              (mode === "auto"
+                ? "Modo noturno automático — a placa confirmou. Ela entra sozinha quando a iluminação calibrada ficar abaixo de 5% por 30 s e sai acima de 10% por 10 s; sem calibração da luz, o automático não entra."
+                : mode === "on"
+                  ? "Modo noturno ligado — a placa confirmou."
+                  : "Modo noturno desligado — a placa confirmou; ela não entra no noturno sozinha.") +
+              activeLabel(statePayload),
+          }
+        : null,
+    unconfirmedMessage: (statePayload) =>
+      nightModeFromPayload(statePayload) === null
+        ? "Comando do modo noturno enviado e aceito pelo MQTTY, mas a placa não confirmou: o estado dela ainda não traz night_mode (firmware anterior à v1.6.0 ignora esse comando). Aguardando a placa voltar na v1.6.0."
+        : `Comando para ${purpose} enviado e aceito pelo MQTTY, mas a placa ainda não confirmou a troca no estado dela (ela segue em ${nightModeFromPayload(statePayload)}). Confira o modo noturno no painel em seguida; se não mudou, peça de novo.`,
+    makeResult: (outcome, message, statePayload, availability) => ({
+      outcome: outcome as NightResult["outcome"],
+      message,
+      statePayload,
+      availability,
+      nightMode: nightModeFromPayload(statePayload),
+      nightActive: nightActiveFromPayload(statePayload),
+    }),
+  });
+}
+
 async function sendOtaCommand(args: {
   username: string;
   password: string;
@@ -1425,5 +1542,6 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
   readSensorState,
   sendDisplayCommand,
   sendLightCommand,
+  sendNightCommand,
   sendOtaCommand,
 });

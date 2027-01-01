@@ -11,6 +11,12 @@
 // calibração de dois pontos não é válida, botões de calibrar
 // escuro/claro (e apagar) pelo mesmo caminho do display, e a série
 // de iluminação no histórico/gráfico/CSV com eixo fixo 0–100%.
+// Modo noturno (firmware v1.6.0, pedido do Paulo em 2027-01-01):
+// seção no cartão do display com Automático/Ligado/Desligado
+// (night=auto/on/off pelo mesmo caminho), modo real e ativo/inativo
+// vindos da placa (night_mode/night_active); enquanto ela estiver na
+// v1.5.0, sem esses campos, a seção diz que aguarda a v1.6.0 e os
+// botões ficam desabilitados — nunca um estado fingido.
 // Esta tela pede uma nova leitura no ritmo que o servidor devolve
 // (next_retry_ms) e mostra honestamente quando ainda não há leitura,
 // quando a placa está offline ou quando o sensor não respondeu.
@@ -1291,6 +1297,33 @@ export function App() {
     },
   });
 
+  // Modo noturno (firmware v1.6.0): mesmo caminho do display — o
+  // botão manda night=auto/on/off e espera a placa confirmar pelo
+  // night_mode/night_active do estado republicado, sem otimismo.
+  const [nightNotice, setNightNotice] = useState<string | null>(null);
+  const [nightTarget, setNightTarget] = useState<
+    "auto" | "on" | "off" | null
+  >(null);
+  const setNightMode = useMutation({
+    mutationFn: (mode: "auto" | "on" | "off") =>
+      api.setNightMode({ mode }),
+    onMutate: (mode) => {
+      setNightTarget(mode);
+      setNightNotice(null);
+    },
+    onSuccess: (result) => setNightNotice(result.message),
+    onError: (error) =>
+      setNightNotice(
+        error instanceof Error
+          ? error.message
+          : "O comando do modo noturno falhou antes de responder.",
+      ),
+    onSettled: () => {
+      setNightTarget(null);
+      void queryClient.invalidateQueries({ queryKey: ["climate-status"] });
+    },
+  });
+
   useEffect(() => {
     if (!configured || !isOwner) return;
     let cancelled = false;
@@ -2353,6 +2386,100 @@ export function App() {
                     : ""}
                   Também dá para pedir por voz: “desliga o display”.
                 </p>
+
+                {/* Modo noturno (firmware v1.6.0, Paulo 2027-01-01):
+                    Automático/Ligado/Desligado pelo mesmo caminho do
+                    display, destacando o modo real da placa
+                    (night_mode) e se está ativo agora (night_active).
+                    Sem esses campos (placa na v1.5.0), diz que aguarda
+                    a v1.6.0 e desabilita os botões. */}
+                <div className="mt-5 border-t border-[var(--border)] pt-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <h3 className="flex items-center gap-2 text-sm font-semibold uppercase tracking-wide text-[var(--dim)]">
+                      <Moon
+                        size={16}
+                        aria-hidden
+                        className={
+                          reading?.nightActive
+                            ? "text-[var(--accent)]"
+                            : undefined
+                        }
+                      />
+                      Modo noturno
+                    </h3>
+                    <span
+                      className="text-right text-sm font-semibold"
+                      style={{
+                        color: reading?.nightActive
+                          ? "var(--accent)"
+                          : "var(--dim)",
+                      }}
+                    >
+                      {setNightMode.isPending
+                        ? "Aplicando…"
+                        : !reading || reading.nightMode === null
+                          ? "Aguardando firmware v1.6.0"
+                          : reading.nightActive === true
+                            ? "Noturno ativo agora"
+                            : reading.nightActive === false
+                              ? "Noturno inativo"
+                              : "Ativo agora: desconhecido"}
+                    </span>
+                  </div>
+                  <div
+                    className="mt-4 grid grid-cols-3 gap-2"
+                    role="group"
+                    aria-label="Modo noturno da estação: automático, ligado ou desligado"
+                  >
+                    {(
+                      [
+                        ["auto", "Automático"],
+                        ["on", "Ligado"],
+                        ["off", "Desligado"],
+                      ] as const
+                    ).map(([mode, label]) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        aria-pressed={reading?.nightMode === mode}
+                        disabled={
+                          setNightMode.isPending ||
+                          !reading ||
+                          reading.nightMode === null
+                        }
+                        onClick={() => setNightMode.mutate(mode)}
+                        className={`flex items-center justify-center rounded-xl px-2 py-3 text-sm font-bold disabled:opacity-60 ${
+                          reading?.nightMode === mode
+                            ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                            : "border border-[var(--border)] bg-[var(--surface-2)]"
+                        }`}
+                      >
+                        {setNightMode.isPending && nightTarget === mode
+                          ? "Aplicando…"
+                          : label}
+                      </button>
+                    ))}
+                  </div>
+                  {nightNotice && (
+                    <p role="status" className="mt-3 text-sm leading-relaxed">
+                      {nightNotice}
+                    </p>
+                  )}
+                  <p className="mt-3 text-xs leading-relaxed text-[var(--dim)]">
+                    {!reading
+                      ? "Ainda sem leitura da placa para saber o modo noturno dela. "
+                      : reading.nightMode === null
+                        ? `A placa${reading.firmware ? ` está na v${reading.firmware} e` : ""} ainda não informa o modo noturno — aguardando firmware v1.6.0. Os botões liberam quando ela voltar nessa versão. `
+                        : ""}
+                    No automático, a estação entra sozinha no noturno
+                    quando a iluminação calibrada fica abaixo de 5% por
+                    30 s (OLED no brilho mínimo e LED de publicação
+                    apagado) e sai acima de 10% por 10 s; sem calibração
+                    da luz, o automático não entra. Ligado força agora;
+                    Desligado nunca entra. Também dá para pedir por voz:
+                    “liga o modo noturno”.
+                  </p>
+                </div>
               </section>
             )}
 

@@ -1,8 +1,9 @@
-# Para o Muse — estação de clima ESP32-S3 (v1.5.0)
+# Para o Muse — estação de clima ESP32-S3 (v1.6.0)
 
 Guia para outro Muse reproduzir e operar este sistema com o dono.
-Leia o `README.md` primeiro; aqui ficam arquitetura, credenciais,
-comandos e armadilhas.
+Leia o `README.md` primeiro (Início Rápido, BOM e diagrama) e
+`docs/detalhes-tecnicos.md` para os detalhes internos; aqui ficam
+arquitetura, credenciais, comandos e armadilhas.
 
 ## Arquitetura
 
@@ -14,7 +15,7 @@ MQTTY (https://mqtty.com) — tópicos esp32-clima/state|availability|cmd
    ▲
 Painel do Clima ESP32 (Espaço no Muse, código em app-painel/)
    lê o estado, grava histórico 1/min (30 dias) + agregados/hora (3 anos),
-   comanda display, calibração do LDR e OTA — só dono/agente
+   comanda display, modo noturno, calibração do LDR e OTA — só dono/agente
 ```
 
 ## Credenciais (nunca pela conversa)
@@ -40,12 +41,17 @@ Painel do Clima ESP32 (Espaço no Muse, código em app-painel/)
   Presença retida em `esp32-clima/availability` (Last Will `offline`).
 - Comandos em `esp32-clima/cmd`, **nunca retained**, validados na
   placa: `status`, `interval=5..3600`, `display=on|off`,
-  `light=cal_dark|cal_light|cal_reset`,
+  `light=cal_dark|cal_light|cal_reset`, `night=auto|on|off`,
   `ota=<url-https>|<sha256-hex-64>`.
 - Pelo painel (ações declaradas, só dono/agente): leitura do estado,
-  histórico, `setDisplay`, `calibrateLight` (dark/light/reset) e
+  histórico, `setDisplay`, `setnightmode` (auto/on/off),
+  `calibrateLight` (dark/light/reset) e
   `updateFirmware(url, sha256, expectedVersion)` com allowlist de
   hosts e confirmação pela versão republicada após o reboot.
+- Modo noturno (v1.6.0): `night=auto` padrão, persistido na NVS;
+  entra com luz calibrada <5% por 30 s (OLED no brilho mínimo,
+  LED azul apagado), sai >10% por 10 s. Sem calibração, o auto
+  não entra. Botões no cartão Display da estação.
 - Calibração do LDR: escuro total → `cal_dark`; luz total →
   `cal_light`; conferir `light_calibrated: true`, ~0% e ~100%.
   Percentual relativo ao ambiente, não é lux.

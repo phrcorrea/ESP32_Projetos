@@ -22,8 +22,12 @@
 // light=cal_dark / light=cal_light / light=cal_reset so the ambient
 // light calibration (kept in the board's NVS) can be done from the
 // panel or by voice, confirmed through the light_pct /
-// light_calibrated the board republishes. No other command is
-// published. The password stays server-side and is never
+// light_calibrated the board republishes. Fourth exception, at his
+// request on 2027-01-01 (automatic night mode when the LDR sees
+// darkness, with buttons in the display card): setNightMode publishes
+// night=auto / night=on / night=off, confirmed through the night_mode
+// / night_active the board republishes (firmware v1.6.0). No other
+// command is published. The password stays server-side and is never
 // returned to the browser. Same one-reader gate as Controle do Rádio:
 // MQTTY refuses connections (code 3) when connects come too fast or
 // device slots fill, so one lease holder connects at a time, starts are
@@ -116,6 +120,17 @@ const readingSchema = z.object({
   lightRaw: z.number().int().min(0).max(4095).nullable().default(null),
   lightPct: z.number().min(0).max(100).nullable().default(null),
   lightCalibrated: z.boolean().nullable().default(null),
+  // Automatic night mode (firmware v1.6.0+, Paulo 2027-01-01):
+  // night_mode is the mode persisted in the board's NVS — auto
+  // (enters on its own when the calibrated light_pct stays below 5%
+  // for 30s, leaves above 10% for 10s; never enters uncalibrated),
+  // on (forced) or off (never) — and night_active whether night mode
+  // is in effect right now (OLED at minimum brightness, publish LED
+  // silenced). Both default to null: firmware before v1.6.0 does not
+  // publish them, and night_mode null is how setNightMode knows the
+  // command would be ignored. Owner-only in the status.
+  nightMode: z.enum(["auto", "on", "off"]).nullable().default(null),
+  nightActive: z.boolean().nullable().default(null),
 });
 
 // esp_reset_reason_t codes, if the firmware publishes the numeric code
@@ -238,6 +253,14 @@ function parseReadingPayload(payload: string): Reading | null {
     })(),
     lightCalibrated:
       typeof r.light_calibrated === "boolean" ? r.light_calibrated : null,
+    // Unknown enum values from a future firmware become null instead
+    // of rejecting the whole reading.
+    nightMode:
+      r.night_mode === "auto" || r.night_mode === "on" || r.night_mode === "off"
+        ? r.night_mode
+        : null,
+    nightActive:
+      typeof r.night_active === "boolean" ? r.night_active : null,
   };
   const parsed = readingSchema.safeParse(candidate);
   return parsed.success ? parsed.data : null;
@@ -501,6 +524,8 @@ async function loadStatus(ctx: Ctx) {
                 health: null,
                 readingAgeS: null,
                 secretsSource: null,
+                nightMode: null,
+                nightActive: null,
               },
           availability: saved?.availability ?? null,
           received_at: saved ? saved.receivedAt.toISOString() : null,
@@ -886,7 +911,8 @@ async function performRefreshGated(
   };
 }
 
-// ---- Board commands: display (2026-12-30) and OTA (2027-01-01) ----
+// ---- Board commands: display (2026-12-30), OTA, light calibration
+// and night mode (2027-01-01) ----
 //
 // Both publish to esp32-clima/cmd through the same one-connection gate
 // as the reader (same fixed client ID — a second simultaneous
@@ -897,8 +923,9 @@ async function performRefreshGated(
 // skipped, but the lease and any backoff are honored, and the command
 // connection itself re-arms the pacing so the next read does not
 // connect right on its heels. All commands share one serialized
-// chain: display and OTA never interleave, and a second OTA cannot
-// slip in while the first is still being confirmed.
+// chain: display, OTA, light calibration and night mode never
+// interleave, and a second OTA cannot slip in while the first is
+// still being confirmed.
 
 type CommandOutcome =
   | "ok"
@@ -1265,6 +1292,75 @@ async function performLightCommand(
     mode,
     lightPct: result.board?.lightPct ?? null,
     lightCalibrated: result.board?.lightCalibrated ?? null,
+    status,
+    message: result.message,
+    checked_at: result.checkedAt.toISOString(),
+  };
+}
+
+// ---- The automatic night mode (Paulo, 2027-01-01) ----
+//
+// Firmware v1.6.0: night=auto / night=on / night=off on
+// esp32-clima/cmd, never retained, persisted in the board's NVS. In
+// auto the board enters night mode on its own when the calibrated
+// light_pct stays below 5% for 30s and leaves above 10% for 10s
+// (hysteresis; uncalibrated light never enters); on forces it now,
+// off never enters. In night mode the OLED drops to minimum
+// brightness and the blue publish flash is silenced. Confirmation is
+// the night_mode / night_active in the state the board
+// force-publishes after applying the command. A retained state
+// without night_mode is pre-v1.6.0 firmware (the board on v1.5.0
+// today): the command is not sent and that is said honestly.
+
+type NightMode = "auto" | "on" | "off";
+
+type NightCommandResult = {
+  ok: boolean;
+  confirmed: boolean;
+  mode: NightMode;
+  nightMode: NightMode | null;
+  nightActive: boolean | null;
+  status:
+    | "ok"
+    | "sent-unconfirmed"
+    | "board-offline"
+    | "unsupported-firmware"
+    | "auth-error"
+    | "no-permission"
+    | "network-error"
+    | "timeout"
+    | "broker-busy"
+    | "not-configured"
+    | "throttled";
+  message: string;
+  checked_at: string;
+};
+
+async function performNightCommand(
+  ctx: Ctx,
+  mode: NightMode,
+): Promise<NightCommandResult> {
+  const modeLabel =
+    mode === "auto" ? "automático" : mode === "on" ? "ligado" : "desligado";
+  const result = await performBoardCommand(ctx, {
+    purpose: `pôr o modo noturno em ${modeLabel}`,
+    // The privileged side waits up to ~6s: the board force-publishes
+    // its state right after applying the command.
+    leaseExtraMs: 10000,
+    invoke: (config) =>
+      ctx.executePrivileged(privileged.sendNightCommand, {
+        username: config.username,
+        password: config.password,
+        mode,
+      }),
+  });
+  const status = result.outcome as NightCommandResult["status"];
+  return {
+    ok: status === "ok" || status === "sent-unconfirmed",
+    confirmed: status === "ok",
+    mode,
+    nightMode: result.board?.nightMode ?? null,
+    nightActive: result.board?.nightActive ?? null,
     status,
     message: result.message,
     checked_at: result.checkedAt.toISOString(),
@@ -1760,7 +1856,7 @@ async function loadDailyExtremes(
 export const Actions = {
   getClimateStatus: defineAction({
     description:
-      "Returns the last real reading from Paulo's ESP32-S3 + BME280 sensor (temperature °C, humidity %, pressure hPa, estimated altitude, online/offline, when it was received), board health when the firmware publishes it (RSSI, uptime, heap; from firmware v0.2.0 also chip temperature °C, last reset reason, MQTT/Wi-Fi reconnect and sensor error counters, Wi-Fi channel/IP and firmware version — null while the board is on v0.1.0, and owner-only), recent history for trends, the history buffer summary (minute samples retained 30 days, hourly aggregates retained 3 years), and whether live MQTT reading is configured and healthy. History is sampled once per minute in the background; use getHistory for 1h/12h/24h/7d windows (pannable into the past with endAtMs; 30d/1y/3y also accepted). When the stored reading is stale it first re-reads the sensor live, so the answer is never frozen just because the panel screen is closed. The reading's displayOn says whether the station's OLED display is on (firmware v1.2.0+; null on older firmware) — use setDisplay when Paulo asks to turn the display on or off, by voice or chat. From firmware v1.3.2+/v1.4.0 the reading also carries the OTA and honest-health fields (owner-only, null on older firmware): ota (idle/downloading/error) with otaProgress (0-100 while downloading) and otaError, health (healthy only with a fresh reading; ota while updating, stale when the measurement is over 60s old, time_unsynced, degraded), readingAgeS (the measurement's real age in seconds), and secretsSource (nvs = credentials stored on the board so a generic secretless .bin is safe to OTA; secrets_h = compiled in; none) — use updateFirmware to trigger an automatic OTA when Paulo asks for a firmware update, and poll this status to follow otaProgress and confirm the board returns on the new firmware version. From firmware v1.5.0 the reading also carries the ambient light from the LDR on GPIO4: lightPct (0-100%, one decimal), lightRaw (ADC 0-4095) and lightCalibrated — while lightCalibrated is false, lightPct is only the raw fraction of the ADC scale, so say it is uncalibrated and never present it as calibrated light; all three are null on older firmware. Use calibrateLight when Paulo asks to calibrate the light (dark/full light) or erase that calibration. Those are the only commands this Space sends. Values are stored and returned raw (full sensor resolution, so averages stay exact), but Paulo decided on 2026-12-30 that everything shown or spoken uses one decimal place only — round temperature, humidity, pressure, altitude, dew point and light percentage to one decimal when reporting them to him.",
+      "Returns the last real reading from Paulo's ESP32-S3 + BME280 sensor (temperature °C, humidity %, pressure hPa, estimated altitude, online/offline, when it was received), board health when the firmware publishes it (RSSI, uptime, heap; from firmware v0.2.0 also chip temperature °C, last reset reason, MQTT/Wi-Fi reconnect and sensor error counters, Wi-Fi channel/IP and firmware version — null while the board is on v0.1.0, and owner-only), recent history for trends, the history buffer summary (minute samples retained 30 days, hourly aggregates retained 3 years), and whether live MQTT reading is configured and healthy. History is sampled once per minute in the background; use getHistory for 1h/12h/24h/7d windows (pannable into the past with endAtMs; 30d/1y/3y also accepted). When the stored reading is stale it first re-reads the sensor live, so the answer is never frozen just because the panel screen is closed. The reading's displayOn says whether the station's OLED display is on (firmware v1.2.0+; null on older firmware) — use setDisplay when Paulo asks to turn the display on or off, by voice or chat. From firmware v1.3.2+/v1.4.0 the reading also carries the OTA and honest-health fields (owner-only, null on older firmware): ota (idle/downloading/error) with otaProgress (0-100 while downloading) and otaError, health (healthy only with a fresh reading; ota while updating, stale when the measurement is over 60s old, time_unsynced, degraded), readingAgeS (the measurement's real age in seconds), and secretsSource (nvs = credentials stored on the board so a generic secretless .bin is safe to OTA; secrets_h = compiled in; none) — use updateFirmware to trigger an automatic OTA when Paulo asks for a firmware update, and poll this status to follow otaProgress and confirm the board returns on the new firmware version. From firmware v1.5.0 the reading also carries the ambient light from the LDR on GPIO4: lightPct (0-100%, one decimal), lightRaw (ADC 0-4095) and lightCalibrated — while lightCalibrated is false, lightPct is only the raw fraction of the ADC scale, so say it is uncalibrated and never present it as calibrated light; all three are null on older firmware. Use calibrateLight when Paulo asks to calibrate the light (dark/full light) or erase that calibration. From firmware v1.6.0 the reading also carries the automatic night mode (owner-only): nightMode (auto = enters on its own when the calibrated lightPct stays below 5% for 30s and leaves above 10% for 10s, never entering while the light is uncalibrated; on = forced; off = never) and nightActive (whether night mode is in effect right now — OLED at minimum brightness and the publish LED silenced); both are null on older firmware (the board on v1.5.0 does not have night mode yet). Use setNightMode when Paulo asks to change the night mode. Those are the only commands this Space sends. Values are stored and returned raw (full sensor resolution, so averages stay exact), but Paulo decided on 2026-12-30 that everything shown or spoken uses one decimal place only — round temperature, humidity, pressure, altitude, dew point and light percentage to one decimal when reporting them to him.",
     request: z.object({}),
     response: statusResponse,
     privileged: [privileged.readSensorState],
@@ -1789,7 +1885,7 @@ export const Actions = {
 
   refreshSensorState: defineAction({
     description:
-      "Reads the sensor board's real retained state (temperature, humidity, pressure, ambient light, display on/off, online/offline) from MQTTY in the Space backend using the saved esp32-clima credential, stores it with its received time, and reports exactly why if the read fails. Owner only; this read never publishes.",
+      "Reads the sensor board's real retained state (temperature, humidity, pressure, ambient light, display on/off, night mode, online/offline) from MQTTY in the Space backend using the saved esp32-clima credential, stores it with its received time, and reports exactly why if the read fails. Owner only; this read never publishes.",
     request: z.object({ force: z.boolean().optional() }),
     response: z.object({
       status: z.enum([
@@ -1875,6 +1971,39 @@ export const Actions = {
     async handler(ctx, args): Promise<LightCommandResult> {
       requireOwnerOrAgent(ctx);
       return performLightCommand(ctx, args.mode);
+    },
+  }),
+
+  setNightMode: defineAction({
+    description:
+      "Sets the automatic night mode on Paulo's ESP32-S3 climate station (firmware v1.6.0+) — use this when Paulo asks, by voice or chat, to change the night mode (\"liga o modo noturno\", \"modo noturno automático\", \"desliga o modo noturno\"). mode=\"auto\" lets the board enter night mode on its own when the calibrated ambient light (lightPct) stays below 5% for 30s and leave above 10% for 10s (it never enters while the light is uncalibrated); mode=\"on\" forces night mode now; mode=\"off\" means it never enters. In night mode the OLED drops to minimum brightness and the blue publish LED flash is silenced. The mode persists in the board's NVS across reboots and OTA. Publishes night=auto / night=on / night=off to esp32-clima/cmd from the Space backend with the saved esp32-clima credential, never retained, and waits for the board to confirm through night_mode/night_active in its republished state. Returns ok/confirmed, the board's confirmed nightMode and nightActive (whether night mode is in effect right now), and a Portuguese message — relay it honestly: confirmed only when confirmed=true; unsupported-firmware means pre-v1.6.0 (the board on v1.5.0 does not have night mode yet) and the command was not sent; board-offline means not sent. Owner or Paulo's own agent only.",
+    request: z.object({ mode: z.enum(["auto", "on", "off"]) }),
+    response: z.object({
+      ok: z.boolean(),
+      confirmed: z.boolean(),
+      mode: z.enum(["auto", "on", "off"]),
+      nightMode: z.enum(["auto", "on", "off"]).nullable(),
+      nightActive: z.boolean().nullable(),
+      status: z.enum([
+        "ok",
+        "sent-unconfirmed",
+        "board-offline",
+        "unsupported-firmware",
+        "auth-error",
+        "no-permission",
+        "network-error",
+        "timeout",
+        "broker-busy",
+        "not-configured",
+        "throttled",
+      ]),
+      message: z.string(),
+      checked_at: z.string(),
+    }),
+    privileged: [privileged.sendNightCommand],
+    async handler(ctx, args): Promise<NightCommandResult> {
+      requireOwnerOrAgent(ctx);
+      return performNightCommand(ctx, args.mode);
     },
   }),
 
@@ -2381,7 +2510,7 @@ export const Actions = {
 
   saveLiveConfig: defineAction({
     description:
-      "Saves the esp32-clima MQTTY credential Paulo pasted into the panel for backend sensor reading, the display on/off command, the light calibration command and the firmware OTA trigger (owner only; the password is never shown back nor sent to the browser).",
+      "Saves the esp32-clima MQTTY credential Paulo pasted into the panel for backend sensor reading, the display on/off command, the light calibration command, the night mode command and the firmware OTA trigger (owner only; the password is never shown back nor sent to the browser).",
     request: z.object({
       username: z.string().trim().min(1).max(128),
       password: z.string().trim().min(1).max(256),

@@ -1,5 +1,5 @@
 /*
-  ESP32-S3 + BME280 + OLED SSD1306 + MQTT/TLS - v1.5.0
+  ESP32-S3 + BME280 + OLED SSD1306 + MQTT/TLS - v1.6.0
 
   Estacao de clima: le temperatura, umidade e pressao barometrica
   do BME280 por I2C e publica o estado retido via MQTT/TLS para
@@ -11,6 +11,7 @@
     esp32-clima/cmd           comandos, nunca retidos:
                               status | interval=5..3600 | display=on | display=off
                               light=cal_dark | light=cal_light | light=cal_reset
+                              night=auto | night=on | night=off
                               ota=<url-https>|<sha256-hex-64>
 
   OTA: baixa o .bin por HTTPS e grava na particao inativa, mas
@@ -60,6 +61,20 @@
   fracao bruta da escala do ADC e light_calibrated=false:
   nunca apresentado como percentual de luz de verdade.
   light=cal_reset apaga a calibracao.
+
+  Modo noturno (v1.6.0): night=auto|on|off, persistido na
+  NVS (namespace "clima-night", sobrevive a reboot, OTA e ao
+  reset de credenciais), padrao auto. Em auto, entra no
+  noturno com light_pct CALIBRADO abaixo de 5% por 30 s
+  seguidos e sai acima de 10% por 10 s seguidos (histerese,
+  sem piscar na fronteira). Sem calibracao valida, o auto
+  nunca entra sozinho. No noturno: OLED com brilho minimo
+  (dim, legivel de perto, sem apagar) e flash azul de
+  publicacao apagado; vermelho de sem Wi-Fi, verde de
+  conexao e roxo de OTA continuam (sao alerta/diagnostico,
+  e a tela de OTA volta ao brilho normal). display=off
+  manual vence o noturno; display=on volta ao comportamento
+  do modo. Estado publica "night_mode" e "night_active".
 
   Display OLED SSD1306 0,96" 128x64 (opcional), no mesmo
   barramento I2C do BME280 (0x3C, com busca em 0x3D): mostra
@@ -145,7 +160,7 @@
 #define MQTT_TOPIC_PREFIX "esp32-clima"
 #endif
 
-#define FIRMWARE_VERSION "1.5.0"
+#define FIRMWARE_VERSION "1.6.0"
 
 static const char MQTT_ROOT_CA[] = R"EOF(
 -----BEGIN CERTIFICATE-----
@@ -197,7 +212,7 @@ struct Reading {
 };
 
 struct Command {
-  uint8_t type;  // 1=status, 2=interval, 3=display, 4=ota, 5=light cal (value 1=dark, 2=light, 0=reset)
+  uint8_t type;  // 1=status, 2=interval, 3=display, 4=ota, 5=light cal (1=dark, 2=light, 0=reset), 6=night (0=auto, 1=on, 2=off)
   int value;
   char url[384];     // somente OTA: URL HTTPS do .bin
   char sha256[65];   // somente OTA: SHA-256 esperado, 64 hex minusculos
@@ -311,6 +326,94 @@ static bool applyLightCalibration(int which) {  // 1=dark, 2=light, 0=reset
   return true;
 }
 
+// --- Modo noturno (v1.6.0) ---
+// nightMode: 0=auto (padrao), 1=on (forcado), 2=off (nunca).
+// nightActive e o estado efetivo agora (OLED dim + sem flash
+// azul). Persistido em namespace proprio da NVS.
+static volatile int nightMode = 0;
+static volatile bool nightActive = false;
+static const float NIGHT_ENTER_PCT = 5.0f;   // entra abaixo disto
+static const float NIGHT_EXIT_PCT = 10.0f;   // sai acima disto
+static const uint32_t NIGHT_ENTER_MS = 30000;  // escuro sustentado
+static const uint32_t NIGHT_EXIT_MS = 10000;   // claro sustentado
+static uint32_t nightDarkSinceMs = 0;   // 0 = nao esta contando
+static uint32_t nightLightSinceMs = 0;
+
+static const char *nightModeText() {
+  if (nightMode == 1) return "on";
+  if (nightMode == 2) return "off";
+  return "auto";
+}
+
+static void loadNightMode() {
+  Preferences prefs;
+  if (prefs.begin("clima-night", true)) {
+    int stored = prefs.getInt("night_mode", 0);
+    prefs.end();
+    if (stored >= 0 && stored <= 2) nightMode = stored;
+  }
+  nightActive = (nightMode == 1);
+  Serial.printf("[NIGHT] modo=%s ativo=%s\n", nightModeText(),
+                nightActive ? "sim" : "nao");
+}
+
+static void setNightActive(bool active, const char *why) {
+  if (nightActive == active) return;
+  nightActive = active;
+  forcePublish = true;  // painel ve a transicao na hora
+  Serial.printf("[NIGHT] %s (%s)\n", active ? "entrou no noturno" : "saiu do noturno", why);
+}
+
+// Avaliado a cada leitura do LDR (2 s). So percentual
+// calibrado conta: sem calibracao, auto nao entra sozinho.
+static void evaluateNight(float pct, bool calibrated) {
+  if (nightMode == 1) { setNightActive(true, "night=on"); return; }
+  if (nightMode == 2) { setNightActive(false, "night=off"); return; }
+  if (!calibrated || isnan(pct)) {
+    nightDarkSinceMs = 0;
+    nightLightSinceMs = 0;
+    setNightActive(false, "sem calibracao");
+    return;
+  }
+  uint32_t now = millis();
+  if (pct < NIGHT_ENTER_PCT) {
+    nightLightSinceMs = 0;
+    if (!nightActive) {
+      if (nightDarkSinceMs == 0) nightDarkSinceMs = now;
+      else if (now - nightDarkSinceMs >= NIGHT_ENTER_MS)
+        setNightActive(true, "escuro sustentado");
+    }
+  } else if (pct > NIGHT_EXIT_PCT) {
+    nightDarkSinceMs = 0;
+    if (nightActive) {
+      if (nightLightSinceMs == 0) nightLightSinceMs = now;
+      else if (now - nightLightSinceMs >= NIGHT_EXIT_MS)
+        setNightActive(false, "claro sustentado");
+    }
+  } else {
+    // Zona morta da histerese: mantem o estado, zera contagens.
+    nightDarkSinceMs = 0;
+    nightLightSinceMs = 0;
+  }
+}
+
+static void applyNightMode(int mode) {  // 0=auto, 1=on, 2=off
+  nightMode = mode;
+  nightDarkSinceMs = 0;
+  nightLightSinceMs = 0;
+  Preferences prefs;
+  if (prefs.begin("clima-night", false)) {
+    prefs.putInt("night_mode", mode);
+    prefs.end();
+  }
+  // on/off valem na hora; auto reavalia pelas regras (mantem o
+  // estado atual ate a condicao sustentada de entrada/saida).
+  if (mode == 1) setNightActive(true, "night=on");
+  if (mode == 2) setNightActive(false, "night=off");
+  Serial.printf("[NIGHT] modo=%s ativo=%s\n", nightModeText(),
+                nightActive ? "sim" : "nao");
+}
+
 // LED RGB da placa (GPIO48 nas DevKit ESP32-S3), controlado por
 // tarefa propria para nunca bloquear MQTT/Wi-Fi:
 // - sem Wi-Fi: pisca vermelho;
@@ -409,6 +512,7 @@ static void ledTask(void *parameter) {
 
     if (seenBlueFlashes != blueFlashRequests) {
       seenBlueFlashes = blueFlashRequests;
+      if (nightActive) continue;  // noturno: sem flash azul
       ledSet(0, 0, 26);
       vTaskDelay(pdMS_TO_TICKS(120));
       ledSet(0, 0, 0);
@@ -681,6 +785,7 @@ static void readSensor() {
   // LDR e independente do BME280: le sempre, mesmo com o
   // sensor de clima falhando, para o estado nao perder a luz.
   int lightRawNow = readLightRaw();
+  evaluateNight(lightPercent(lightRawNow), lightCalibratedNow());
   if (xSemaphoreTake(readingMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
     r = latest;
     xSemaphoreGive(readingMutex);
@@ -867,6 +972,15 @@ static void mqttCallback(char *topic, uint8_t *payload, unsigned int length) {
   } else if (strcmp(text, "light=cal_reset") == 0) {
     cmd.type = 5;
     cmd.value = 0;
+  } else if (strcmp(text, "night=auto") == 0) {
+    cmd.type = 6;
+    cmd.value = 0;
+  } else if (strcmp(text, "night=on") == 0) {
+    cmd.type = 6;
+    cmd.value = 1;
+  } else if (strcmp(text, "night=off") == 0) {
+    cmd.type = 6;
+    cmd.value = 2;
   } else if (strncmp(text, "interval=", 9) == 0) {
     char *end = nullptr;
     long value = strtol(text + 9, &end, 10);
@@ -974,19 +1088,19 @@ static bool publishState() {
       "{\"sensor\":\"BME280\",\"sensor_ok\":true,\"i2c_address\":\"0x%02X\","
       "\"temperature_c\":%.2f,\"humidity_pct\":%.1f,\"pressure_hpa\":%.2f,"
       "\"altitude_m\":%.1f,\"interval_s\":%lu,\"sequence\":%lu,"
-      "\"epoch\":%ld,\"rssi_dbm\":%d,\"uptime_s\":%lu,\"heap_free\":%u,\"chip_temp_c\":%.1f,\"reset_reason\":\"%s\",\"mqtt_reconnects\":%lu,\"wifi_reconnects\":%lu,\"sensor_errors\":%lu,\"wifi_channel\":%d,\"ip\":\"%s\",\"firmware\":\"%s\",\"time_valid\":%s,\"health\":\"%s\",\"reading_age_s\":%lu,\"display_on\":%s,\"secrets_source\":\"%s\"%s%s}",
+      "\"epoch\":%ld,\"rssi_dbm\":%d,\"uptime_s\":%lu,\"heap_free\":%u,\"chip_temp_c\":%.1f,\"reset_reason\":\"%s\",\"mqtt_reconnects\":%lu,\"wifi_reconnects\":%lu,\"sensor_errors\":%lu,\"wifi_channel\":%d,\"ip\":\"%s\",\"firmware\":\"%s\",\"time_valid\":%s,\"health\":\"%s\",\"reading_age_s\":%lu,\"display_on\":%s,\"night_mode\":\"%s\",\"night_active\":%s,\"secrets_source\":\"%s\"%s%s}",
       r.i2cAddress, r.temperatureC, r.humidityPct, r.pressureHpa,
       r.altitudeM, (unsigned long)publishIntervalS,
       (unsigned long)r.sequence, (long)r.epoch, WiFi.RSSI(),
-      (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), temperatureRead(), resetReasonText(), (unsigned long)mqttReconnects, (unsigned long)wifiReconnects, (unsigned long)sensorErrors, WiFi.channel(), WiFi.localIP().toString().c_str(), FIRMWARE_VERSION, timeValid() ? "true" : "false", health, (unsigned long)readingAgeS, displayOn ? "true" : "false", secretsSource, lightJson, otaJson);
+      (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), temperatureRead(), resetReasonText(), (unsigned long)mqttReconnects, (unsigned long)wifiReconnects, (unsigned long)sensorErrors, WiFi.channel(), WiFi.localIP().toString().c_str(), FIRMWARE_VERSION, timeValid() ? "true" : "false", health, (unsigned long)readingAgeS, displayOn ? "true" : "false", nightModeText(), nightActive ? "true" : "false", secretsSource, lightJson, otaJson);
   } else {
     jsonLen = snprintf(json, sizeof(json),
       "{\"sensor\":\"BME280\",\"sensor_ok\":false,"
       "\"interval_s\":%lu,\"sequence\":%lu,\"epoch\":%ld,"
-      "\"rssi_dbm\":%d,\"uptime_s\":%lu,\"heap_free\":%u,\"chip_temp_c\":%.1f,\"reset_reason\":\"%s\",\"mqtt_reconnects\":%lu,\"wifi_reconnects\":%lu,\"sensor_errors\":%lu,\"wifi_channel\":%d,\"ip\":\"%s\",\"firmware\":\"%s\",\"time_valid\":%s,\"health\":\"degraded\",\"reading_age_s\":%lu,\"display_on\":%s,\"secrets_source\":\"%s\"%s%s}",
+      "\"rssi_dbm\":%d,\"uptime_s\":%lu,\"heap_free\":%u,\"chip_temp_c\":%.1f,\"reset_reason\":\"%s\",\"mqtt_reconnects\":%lu,\"wifi_reconnects\":%lu,\"sensor_errors\":%lu,\"wifi_channel\":%d,\"ip\":\"%s\",\"firmware\":\"%s\",\"time_valid\":%s,\"health\":\"degraded\",\"reading_age_s\":%lu,\"display_on\":%s,\"night_mode\":\"%s\",\"night_active\":%s,\"secrets_source\":\"%s\"%s%s}",
       (unsigned long)publishIntervalS, (unsigned long)r.sequence,
       (long)time(nullptr), WiFi.RSSI(),
-      (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), temperatureRead(), resetReasonText(), (unsigned long)mqttReconnects, (unsigned long)wifiReconnects, (unsigned long)sensorErrors, WiFi.channel(), WiFi.localIP().toString().c_str(), FIRMWARE_VERSION, timeValid() ? "true" : "false", (unsigned long)readingAgeS, displayOn ? "true" : "false", secretsSource, lightJson, otaJson);
+      (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), temperatureRead(), resetReasonText(), (unsigned long)mqttReconnects, (unsigned long)wifiReconnects, (unsigned long)sensorErrors, WiFi.channel(), WiFi.localIP().toString().c_str(), FIRMWARE_VERSION, timeValid() ? "true" : "false", (unsigned long)readingAgeS, displayOn ? "true" : "false", nightModeText(), nightActive ? "true" : "false", secretsSource, lightJson, otaJson);
   }
 
   if (jsonLen <= 0 || jsonLen >= (int)sizeof(json)) {
@@ -1086,6 +1200,10 @@ static void mqttTask(void *parameter) {
         displayOn = (cmd.value != 0);
         forcePublish = true;
         Serial.printf("[CMD] display=%s\n", displayOn ? "on" : "off");
+      } else if (cmd.type == 6) {
+        applyNightMode(cmd.value);
+        forcePublish = true;
+        Serial.printf("[CMD] night=%s\n", nightModeText());
       } else if (cmd.type == 5) {
         bool ok = applyLightCalibration(cmd.value);
         Serial.printf("[CMD] light cal value=%d %s\n", cmd.value,
@@ -1247,6 +1365,7 @@ static void displayTask(void *parameter) {
   int lastState = -1;
   uint32_t lastOledTryMs = 0;
   bool oledPowered = true;
+  int appliedDim = -1;  // -1=desconhecido, 0=brilho normal, 1=dim noturno
 
   for (;;) {
     // Durante o OTA a tela acende para mostrar o progresso, mesmo
@@ -1267,6 +1386,7 @@ static void displayTask(void *parameter) {
       if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
         oled.ssd1306_command(SSD1306_DISPLAYON);
         oledPowered = true;
+        appliedDim = -1;  // reaplica o brilho do modo ao religar
         xSemaphoreGive(i2cMutex);
       }
       lastSequence = UINT32_MAX;  // forca redesenho ao religar
@@ -1282,9 +1402,24 @@ static void displayTask(void *parameter) {
           xSemaphoreGive(i2cMutex);
         }
         lastSequence = UINT32_MAX;  // forca redesenho ao aparecer
+        appliedDim = -1;
       }
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
+    }
+
+    // Brilho do modo noturno: dim minimo no noturno, normal
+    // fora dele e durante o OTA (progresso precisa ser legivel).
+    {
+      int wantDim = (nightActive && otaState != 1) ? 1 : 0;
+      if (wantDim != appliedDim) {
+        if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+          oled.dim(wantDim == 1);
+          appliedDim = wantDim;
+          xSemaphoreGive(i2cMutex);
+          Serial.printf("[OLED] brilho %s\n", wantDim ? "minimo (noturno)" : "normal");
+        }
+      }
     }
 
     // Segura a tela de boot (nome + versao) por ~4 s; OTA tem
@@ -1607,6 +1742,7 @@ void setup() {
   analogReadResolution(12);
   analogSetPinAttenuation(LDR_ADC_PIN, ADC_11db);  // faixa ~0..3,1 V
   loadLightCalibration();
+  loadNightMode();
   loadCredentials();
 
   snprintf(cmdTopic, sizeof(cmdTopic), "%s/cmd", credTopicPrefix);
