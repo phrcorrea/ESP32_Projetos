@@ -43,6 +43,13 @@
       "when": 1798652948793,
       "tag": "0006_reset_history_for_new_firmware_compile",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1798843920197,
+      "tag": "0007_add_light_pct_history",
+      "breakpoints": true
     }
   ]
 }

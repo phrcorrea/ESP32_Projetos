@@ -1,15 +1,29 @@
 // Painel do Clima ESP32 — actions.
 //
-// Mostly read-only by the owner's decision: the MQTTY HTTP
+// Mostly read-only by Paulo's decision (2026-12-29): the MQTTY HTTP
 // token stays with the radio, so this Space subscribes, in the backend,
 // to the retained esp32-clima/state + esp32-clima/availability topics
-// using the esp32-clima credential o dono pastes into the panel
+// using the esp32-clima credential Paulo pastes into the panel
 // (saveLiveConfig, owner only). The one exception, at his request on
-// ("desliga o display" by voice, and the same control in the
+// 2026-12-30 ("desliga o display" by voice, and the same control in the
 // panel): setDisplay publishes display=on/off to esp32-clima/cmd with
 // that same credential over MQTT — no HTTP token involved — and
-// confirms through the display_on the board republishes. No other
-// command is published. The password stays server-side and is never
+// confirms through the display_on the board republishes. Second
+// exception, at his request on 2027-01-01 ("eu gostaria que você mesmo
+// armazenasse compilasse, gerasse o bin e fizesse o OTA todo
+// automático"): updateFirmware publishes ota=<url-https>|<sha256> to
+// the same topic so Amora can trigger the board's automatic OTA after
+// compiling and hosting the .bin; the board itself downloads it,
+// verifies the SHA-256 and reboots, and confirmation is the
+// ota="downloading" it republishes (firmware v1.3.2+). Third
+// exception, at his request on 2027-01-01 ("eu quero ver essa função
+// entrando via OTA, a outra função LDR" — the board came back on
+// v1.5.0 publishing the LDR fields): calibrateLight publishes
+// light=cal_dark / light=cal_light / light=cal_reset so the ambient
+// light calibration (kept in the board's NVS) can be done from the
+// panel or by voice, confirmed through the light_pct /
+// light_calibrated the board republishes. No other command is
+// published. The password stays server-side and is never
 // returned to the browser. Same one-reader gate as Controle do Rádio:
 // MQTTY refuses connections (code 3) when connects come too fast or
 // device slots fill, so one lease holder connects at a time, starts are
@@ -67,6 +81,41 @@ const readingSchema = z.object({
   // OLED SSD1306 on/off as the board last applied it (firmware
   // v1.2.0+). Null on older firmware: unknown, never assumed.
   displayOn: z.boolean().nullable().default(null),
+  // OTA + honest-health fields (firmware v1.3.2+/v1.4.0, parsed at
+  // Paulo's request on 2027-01-01 alongside updateFirmware). `ota` is
+  // idle/downloading/error, with ota_progress (0-100) while
+  // downloading and ota_error after a failure or rejection; `health`
+  // is healthy only with a fresh reading (ota/stale/time_unsynced/
+  // degraded otherwise) and reading_age_s is the measurement's real
+  // age. secrets_source (v1.4.0) says where the board's credentials
+  // live — nvs (a generic, secretless .bin is safe to OTA),
+  // secrets_h (compiled in) or none — never the values themselves.
+  // All default to null: older firmware simply does not publish them.
+  ota: z.enum(["idle", "downloading", "error"]).nullable().default(null),
+  otaProgress: z.number().int().min(0).max(100).nullable().default(null),
+  otaError: z.string().max(64).nullable().default(null),
+  otaHeapMin: z.number().int().min(0).nullable().default(null),
+  health: z
+    .enum(["healthy", "ota", "stale", "time_unsynced", "degraded"])
+    .nullable()
+    .default(null),
+  readingAgeS: z.number().int().min(0).nullable().default(null),
+  secretsSource: z
+    .enum(["nvs", "secrets_h", "none"])
+    .nullable()
+    .default(null),
+  // Ambient light from the LDR on GPIO4 (firmware v1.5.0+):
+  // light_raw is the ADC average (0-4095), light_pct the 0-100
+  // percentage and light_calibrated whether the two-point
+  // calibration (dark = 0%, full light = 100%, kept in the board's
+  // NVS) is valid. While light_calibrated is false, light_pct is
+  // only the raw fraction of the ADC scale — never present it as
+  // calibrated light. All default to null: firmware before v1.5.0
+  // does not publish them, and light_calibrated null is how
+  // calibrateLight knows the command would be ignored.
+  lightRaw: z.number().int().min(0).max(4095).nullable().default(null),
+  lightPct: z.number().min(0).max(100).nullable().default(null),
+  lightCalibrated: z.boolean().nullable().default(null),
 });
 
 // esp_reset_reason_t codes, if the firmware publishes the numeric code
@@ -122,6 +171,12 @@ function parseReadingPayload(payload: string): Reading | null {
   if (sensorOk && (temperatureC === null || humidityPct === null || pressureHpa === null)) {
     return null;
   }
+  // Diagnostic counters are clamped instead of rejecting the whole
+  // reading if a future firmware reports outside today's ranges.
+  const clampedInt = (v: unknown, min: number, max: number): number | null => {
+    const n = int(v);
+    return n === null ? null : Math.min(max, Math.max(min, n));
+  };
   const candidate: Reading = {
     sensorOk,
     sensor: str(r.sensor, 64),
@@ -149,6 +204,40 @@ function parseReadingPayload(payload: string): Reading | null {
     ip: str(r.ip, 45),
     firmware: str(r.firmware, 32),
     displayOn: typeof r.display_on === "boolean" ? r.display_on : null,
+    // Unknown enum values from a future firmware become null instead
+    // of rejecting the whole reading.
+    ota:
+      r.ota === "idle" || r.ota === "downloading" || r.ota === "error"
+        ? r.ota
+        : null,
+    otaProgress: clampedInt(r.ota_progress, 0, 100),
+    otaError: str(r.ota_error, 64),
+    otaHeapMin: clampedInt(r.ota_heap_min, 0, Number.MAX_SAFE_INTEGER),
+    health:
+      r.health === "healthy" ||
+      r.health === "ota" ||
+      r.health === "stale" ||
+      r.health === "time_unsynced" ||
+      r.health === "degraded"
+        ? r.health
+        : null,
+    readingAgeS: clampedInt(r.reading_age_s, 0, Number.MAX_SAFE_INTEGER),
+    secretsSource:
+      r.secrets_source === "nvs" ||
+      r.secrets_source === "secrets_h" ||
+      r.secrets_source === "none"
+        ? r.secrets_source
+        : null,
+    // LDR fields are clamped instead of rejecting the whole reading;
+    // the LDR is independent of the BME280, so they parse even when
+    // sensor_ok is false.
+    lightRaw: clampedInt(r.light_raw, 0, 4095),
+    lightPct: (() => {
+      const n = num(r.light_pct);
+      return n === null ? null : Math.min(100, Math.max(0, n));
+    })(),
+    lightCalibrated:
+      typeof r.light_calibrated === "boolean" ? r.light_calibrated : null,
   };
   const parsed = readingSchema.safeParse(candidate);
   return parsed.success ? parsed.data : null;
@@ -160,21 +249,25 @@ function requireOwner(ctx: Ctx) {
   }
 }
 
-// Driving the physical board (the display command) is for o dono in the
-// panel or Amora acting for him with a verified local delegate identity
-// — the same gate as Controle do Rádio's sendCommand. Viewerless
-// callers are refused: a signed-out guest has no verified identity
-// either, so absence of a viewer proves nothing.
+// Driving the physical board (the display command and the firmware
+// OTA trigger) is for Paulo in the panel or Amora acting for him with
+// a verified local delegate identity — the same gate as Controle do
+// Rádio's sendCommand. Viewerless callers are refused: a signed-out
+// guest has no verified identity either, so absence of a viewer proves
+// nothing. This matters most for updateFirmware: whoever can call it
+// can point the board at a .bin of their choosing (the SHA-256 proves
+// integrity, not authorship), so it never opens to guests or other
+// collaborators.
 function requireOwnerOrAgent(ctx: Ctx) {
   const viewer = ctx.viewer;
   const isOwnerAgent =
     viewer?.source === "local" && viewer.delegate === "agent";
   if (!viewer?.isOwner && !isOwnerAgent) {
-    throw new Error("Só o dono do painel pode comandar o display.");
+    throw new Error("Só o dono do painel pode comandar a placa.");
   }
 }
 
-// History design: sample the retained state once per
+// History design (Paulo, 2026-12-30): sample the retained state once per
 // clock minute into a rolling 30-day buffer (~43,200 rows max). The
 // unique sample_minute index makes every writer — panel refresh, status
 // re-read, the every-minute background recorder — race safely for the
@@ -226,6 +319,12 @@ async function recordSampleIfDue(
   ) {
     return false;
   }
+  // Firmware v1.3.2+ reports the measurement's real age precisely so
+  // the panel never records a frozen reading as current (health
+  // "stale" past 60s); honor it with the same bound as the epoch.
+  if (board.readingAgeS !== null && board.readingAgeS > SAMPLE_MAX_EPOCH_AGE_S) {
+    return false;
+  }
   const db = ctx.db<typeof schema>();
   // Same publish (sequence + epoch) as the last sample: the board has
   // not published anything new, so this minute stays a gap instead of
@@ -249,6 +348,7 @@ async function recordSampleIfDue(
       temperatureC: board.temperatureC,
       humidityPct: board.humidityPct,
       pressureHpa: board.pressureHpa,
+      lightPct: board.lightPct,
       sampleMinute: Math.floor(now.getTime() / 60000),
       receivedAt: now,
     })
@@ -272,6 +372,10 @@ async function recordSampleIfDue(
         pressureSum: board.pressureHpa,
         pressureMin: board.pressureHpa,
         pressureMax: board.pressureHpa,
+        lightSamples: board.lightPct !== null ? 1 : 0,
+        lightSum: board.lightPct,
+        lightMin: board.lightPct,
+        lightMax: board.lightPct,
       })
       .onConflictDoUpdate({
         target: agg.hourStart,
@@ -286,6 +390,16 @@ async function recordSampleIfDue(
           pressureSum: sql`${agg.pressureSum} + ${board.pressureHpa}`,
           pressureMin: sql`min(${agg.pressureMin}, ${board.pressureHpa})`,
           pressureMax: sql`max(${agg.pressureMax}, ${board.pressureHpa})`,
+          // No light in this sample (pre-v1.5.0 firmware): the hour's
+          // light aggregates stay untouched, null if never recorded.
+          ...(board.lightPct !== null
+            ? {
+                lightSamples: sql`${agg.lightSamples} + 1`,
+                lightSum: sql`coalesce(${agg.lightSum}, 0) + ${board.lightPct}`,
+                lightMin: sql`min(coalesce(${agg.lightMin}, ${board.lightPct}), ${board.lightPct})`,
+                lightMax: sql`max(coalesce(${agg.lightMax}, ${board.lightPct}), ${board.lightPct})`,
+              }
+            : {}),
         },
       });
   }
@@ -380,6 +494,13 @@ async function loadStatus(ctx: Ctx) {
                 wifiChannel: null,
                 ip: null,
                 firmware: null,
+                ota: null,
+                otaProgress: null,
+                otaError: null,
+                otaHeapMin: null,
+                health: null,
+                readingAgeS: null,
+                secretsSource: null,
               },
           availability: saved?.availability ?? null,
           received_at: saved ? saved.receivedAt.toISOString() : null,
@@ -394,6 +515,7 @@ async function loadStatus(ctx: Ctx) {
         temperatureC: row.temperatureC,
         humidityPct: row.humidityPct,
         pressureHpa: row.pressureHpa,
+        lightPct: row.lightPct,
       })),
     historyInfo: {
       samples: buffer?.samples ?? 0,
@@ -457,6 +579,7 @@ const statusResponse = z.object({
       temperatureC: z.number(),
       humidityPct: z.number(),
       pressureHpa: z.number(),
+      lightPct: z.number().nullable(),
     }),
   ),
   historyInfo: z.object({
@@ -508,7 +631,7 @@ function backoffMsFor(
       return Math.min(60000, 5000 * 2 ** step);
     case "auth-error":
     case "no-permission":
-      // Only o dono fixing the credential helps, and MQTTY locks out
+      // Only Paulo fixing the credential helps, and MQTTY locks out
       // after repeated failed logins: 30s doubling to 2min.
       return Math.min(120000, 30000 * 2 ** step);
     case "network-error":
@@ -763,51 +886,84 @@ async function performRefreshGated(
   };
 }
 
-// ---- The display command ----
+// ---- Board commands: display (2026-12-30) and OTA (2027-01-01) ----
 //
-// Publishes display=on/off through the same one-connection gate as the
-// reader (same fixed client ID — a second simultaneous connection would
-// take over the first). A tap or a voice request should not wait out
-// the read pacing, so pacing is skipped, but the lease and any backoff
-// are honored, and the command connection itself re-arms the pacing so
-// the next read does not connect right on its heels. Commands are
-// serialized: on-then-off quickly applies in order, never interleaved.
-type DisplayCommandResult = {
-  ok: boolean;
-  confirmed: boolean;
-  displayOn: boolean | null;
-  status:
-    | "ok"
-    | "sent-unconfirmed"
-    | "board-offline"
-    | "auth-error"
-    | "no-permission"
-    | "network-error"
-    | "timeout"
-    | "broker-busy"
-    | "not-configured"
-    | "throttled";
+// Both publish to esp32-clima/cmd through the same one-connection gate
+// as the reader (same fixed client ID — a second simultaneous
+// connection would take over the first), never retained: a retained
+// display=off would re-apply on every reconnect, and a retained
+// ota=... would re-trigger an update on every reconnect. A tap or a
+// voice request should not wait out the read pacing, so pacing is
+// skipped, but the lease and any backoff are honored, and the command
+// connection itself re-arms the pacing so the next read does not
+// connect right on its heels. All commands share one serialized
+// chain: display and OTA never interleave, and a second OTA cannot
+// slip in while the first is still being confirmed.
+
+type CommandOutcome =
+  | "ok"
+  | "sent-unconfirmed"
+  | "board-offline"
+  | "auth-error"
+  | "no-permission"
+  | "network-error"
+  | "timeout"
+  | "broker-busy"
+  // OTA only: the board answered ota="error" (cooldown, already
+  // running, ...), already had a download in progress before we
+  // published, or its firmware does not publish the ota field at all
+  // (pre-v1.3.2: no OTA command support, update via USB first).
+  | "rejected"
+  | "already-downloading"
+  | "unsupported-firmware"
+  | "completed";
+
+type PrivilegedCommandResult = {
+  outcome: CommandOutcome;
   message: string;
-  checked_at: string;
+  statePayload: string | null;
+  availability: "online" | "offline" | null;
+  // OTA only: firmware in the retained state before publishing.
+  firmwareBefore?: string | null;
 };
 
-let displayCommandChain: Promise<unknown> = Promise.resolve();
+type GatedCommandResult = {
+  outcome: CommandOutcome | "not-configured" | "throttled";
+  message: string;
+  board: Reading | null;
+  availability: "online" | "offline" | null;
+  firmwareBefore: string | null;
+  checkedAt: Date;
+};
 
-function performDisplayCommand(
+let boardCommandChain: Promise<unknown> = Promise.resolve();
+
+function performBoardCommand(
   ctx: Ctx,
-  on: boolean,
-): Promise<DisplayCommandResult> {
-  const run = displayCommandChain.then(() =>
-    performDisplayCommandGated(ctx, on),
+  spec: {
+    // What the command is, for the not-configured/throttled messages
+    // ("comandar o display", "disparar a atualização do firmware").
+    purpose: string;
+    // Extra lease beyond LEASE_MS, sized to the confirmation wait so
+    // no reader connects with the same client ID mid-command.
+    leaseExtraMs: number;
+    invoke: (config: {
+      username: string;
+      password: string;
+    }) => Promise<PrivilegedCommandResult>;
+  },
+): Promise<GatedCommandResult> {
+  const run = boardCommandChain.then(() =>
+    performBoardCommandGated(ctx, spec),
   );
-  displayCommandChain = run.catch(() => undefined);
+  boardCommandChain = run.catch(() => undefined);
   return run;
 }
 
-async function performDisplayCommandGated(
+async function performBoardCommandGated(
   ctx: Ctx,
-  on: boolean,
-): Promise<DisplayCommandResult> {
+  spec: Parameters<typeof performBoardCommand>[1],
+): Promise<GatedCommandResult> {
   const db = ctx.db<typeof schema>();
   const checkedAt = new Date();
   const [config] = await db
@@ -816,13 +972,12 @@ async function performDisplayCommandGated(
     .where(eq(schema.liveConfig.id, 1));
   if (!config) {
     return {
-      ok: false,
-      confirmed: false,
-      displayOn: null,
-      status: "not-configured",
-      message:
-        "Falta colar o usuário e a senha da credencial esp32-clima na configuração do painel para comandar o display.",
-      checked_at: checkedAt.toISOString(),
+      outcome: "not-configured",
+      message: `Falta colar o usuário e a senha da credencial esp32-clima na configuração do painel para ${spec.purpose}.`,
+      board: null,
+      availability: null,
+      firmwareBefore: null,
+      checkedAt,
     };
   }
   await db
@@ -842,7 +997,7 @@ async function performDisplayCommandGated(
       .update(schema.readerState)
       .set({
         leaseHolder: token,
-        leaseExpiresAt: new Date(startedAt + LEASE_MS + 10000),
+        leaseExpiresAt: new Date(startedAt + LEASE_MS + spec.leaseExtraMs),
         nextAllowedAt: new Date(startedAt + PACE_MS),
       })
       .where(
@@ -870,46 +1025,47 @@ async function performDisplayCommandGated(
         Math.ceil((reader.backoffUntil.getTime() - Date.now()) / 1000),
       );
       return {
-        ok: false,
-        confirmed: false,
-        displayOn: null,
-        status: "throttled",
-        message: `Esperando o intervalo de segurança do MQTTY (cerca de ${waitS} s) antes de comandar o display. Peça de novo em seguida.`,
-        checked_at: new Date().toISOString(),
+        outcome: "throttled",
+        message: `Esperando o intervalo de segurança do MQTTY (cerca de ${waitS} s) antes de ${spec.purpose}. Peça de novo em seguida.`,
+        board: null,
+        availability: null,
+        firmwareBefore: null,
+        checkedAt: new Date(),
       };
     }
     if (Date.now() >= deadline) {
       return {
-        ok: false,
-        confirmed: false,
-        displayOn: null,
-        status: "throttled",
-        message:
-          "O painel está no meio de uma leitura do sensor e o comando do display não entrou. Peça de novo.",
-        checked_at: new Date().toISOString(),
+        outcome: "throttled",
+        message: `O painel está no meio de uma leitura do sensor e o comando para ${spec.purpose} não entrou. Peça de novo.`,
+        board: null,
+        availability: null,
+        firmwareBefore: null,
+        checkedAt: new Date(),
       };
     }
     await new Promise((resolve) => setTimeout(resolve, 300));
   }
 
-  let status: DisplayCommandResult["status"] = "network-error";
-  let message = "O comando do display falhou antes de responder.";
-  let displayOn: boolean | null = null;
+  let outcome: CommandOutcome = "network-error";
+  let message = `O comando para ${spec.purpose} falhou antes de responder.`;
+  let board: Reading | null = null;
+  let availability: "online" | "offline" | null = null;
+  let firmwareBefore: string | null = null;
   let durationMs: number | null = null;
   try {
-    const result = await ctx.executePrivileged(
-      privileged.sendDisplayCommand,
-      { username: config.username, password: config.password, on },
-    );
+    const result = await spec.invoke({
+      username: config.username,
+      password: config.password,
+    });
     durationMs = Date.now() - startedAt;
-    status = result.outcome;
+    outcome = result.outcome;
     message = result.message;
-    displayOn = result.displayOn;
-    const board = result.statePayload
+    availability = result.availability;
+    firmwareBefore = result.firmwareBefore ?? null;
+    board = result.statePayload
       ? parseReadingPayload(result.statePayload)
       : null;
     if (board) {
-      displayOn = board.displayOn;
       const payload = JSON.stringify(board);
       await db
         .insert(schema.sensorState)
@@ -936,19 +1092,24 @@ async function performDisplayCommandGated(
     }
   } catch (error) {
     durationMs = Date.now() - startedAt;
-    status = "network-error";
-    message = `O comando do display falhou: ${
+    outcome = "network-error";
+    message = `O comando para ${spec.purpose} falhou: ${
       error instanceof Error ? error.message : String(error)
     }`;
   }
 
   // Broker reachable and credential accepted (even if the board is
-  // offline or did not confirm) clears the failure streak; real
-  // connection/credential failures back off like a failed read.
+  // offline, rejected the command, or did not confirm) clears the
+  // failure streak; real connection/credential failures back off like
+  // a failed read.
   const reachable =
-    status === "ok" ||
-    status === "sent-unconfirmed" ||
-    status === "board-offline";
+    outcome === "ok" ||
+    outcome === "completed" ||
+    outcome === "sent-unconfirmed" ||
+    outcome === "board-offline" ||
+    outcome === "rejected" ||
+    outcome === "already-downloading" ||
+    outcome === "unsupported-firmware";
   const [reader] = await db
     .select()
     .from(schema.readerState)
@@ -956,11 +1117,11 @@ async function performDisplayCommandGated(
   const failures = reachable ? 0 : (reader?.consecutiveFailures ?? 0) + 1;
   const backoffMs = reachable
     ? 0
-    : backoffMsFor(status as RefreshResult["status"], failures);
+    : backoffMsFor(outcome as RefreshResult["status"], failures);
   const backoffUntil =
     backoffMs > 0 ? new Date(Date.now() + backoffMs) : null;
   const liveStatusValue = (
-    reachable ? "ok" : status
+    reachable ? "ok" : outcome
   ) as typeof schema.liveStatus.$inferInsert.status;
   await db
     .insert(schema.liveStatus)
@@ -990,13 +1151,272 @@ async function performDisplayCommandGated(
       ),
     );
   ctx.invalidateQueries();
+  return { outcome, message, board, availability, firmwareBefore, checkedAt };
+}
+
+type DisplayCommandResult = {
+  ok: boolean;
+  confirmed: boolean;
+  displayOn: boolean | null;
+  status:
+    | "ok"
+    | "sent-unconfirmed"
+    | "board-offline"
+    | "auth-error"
+    | "no-permission"
+    | "network-error"
+    | "timeout"
+    | "broker-busy"
+    | "not-configured"
+    | "throttled";
+  message: string;
+  checked_at: string;
+};
+
+async function performDisplayCommand(
+  ctx: Ctx,
+  on: boolean,
+): Promise<DisplayCommandResult> {
+  const result = await performBoardCommand(ctx, {
+    purpose: "comandar o display",
+    leaseExtraMs: 10000,
+    invoke: (config) =>
+      ctx.executePrivileged(privileged.sendDisplayCommand, {
+        username: config.username,
+        password: config.password,
+        on,
+      }),
+  });
+  const status = result.outcome as DisplayCommandResult["status"];
   return {
     ok: status === "ok" || status === "sent-unconfirmed",
     confirmed: status === "ok",
-    displayOn,
+    displayOn: result.board?.displayOn ?? null,
     status,
-    message,
-    checked_at: checkedAt.toISOString(),
+    message: result.message,
+    checked_at: result.checkedAt.toISOString(),
+  };
+}
+
+// ---- The LDR light calibration (Paulo, 2027-01-01) ----
+//
+// The board came back from the OTA on v1.5.0 publishing light_raw /
+// light_pct / light_calibrated; the calibration itself (dark = 0%,
+// full light = 100%) lives in the board's NVS and is set with
+// light=cal_dark / light=cal_light / light=cal_reset on
+// esp32-clima/cmd, never retained. Confirmation is the republished
+// state: a fresh sequence with light_calibrated=true and light_pct
+// at the calibrated end (or false again after a reset). The board
+// refuses a point that would leave less than its minimum span
+// between dark and light, and a first point alone still reads
+// light_calibrated=false — both are reported honestly as
+// sent-unconfirmed with the reason, never as success.
+
+type LightMode = "dark" | "light" | "reset";
+
+type LightCommandResult = {
+  ok: boolean;
+  confirmed: boolean;
+  mode: LightMode;
+  lightPct: number | null;
+  lightCalibrated: boolean | null;
+  status:
+    | "ok"
+    | "sent-unconfirmed"
+    | "board-offline"
+    | "unsupported-firmware"
+    | "auth-error"
+    | "no-permission"
+    | "network-error"
+    | "timeout"
+    | "broker-busy"
+    | "not-configured"
+    | "throttled";
+  message: string;
+  checked_at: string;
+};
+
+async function performLightCommand(
+  ctx: Ctx,
+  mode: LightMode,
+): Promise<LightCommandResult> {
+  const purpose =
+    mode === "dark"
+      ? "calibrar o escuro da iluminação"
+      : mode === "light"
+        ? "calibrar o claro da iluminação"
+        : "apagar a calibração da iluminação";
+  const result = await performBoardCommand(ctx, {
+    purpose,
+    // The privileged side waits up to ~15s: the board republishes on
+    // its publish interval (10s by default) with the new percentage.
+    leaseExtraMs: 20000,
+    invoke: (config) =>
+      ctx.executePrivileged(privileged.sendLightCommand, {
+        username: config.username,
+        password: config.password,
+        mode,
+      }),
+  });
+  const status = result.outcome as LightCommandResult["status"];
+  return {
+    ok: status === "ok" || status === "sent-unconfirmed",
+    confirmed: status === "ok",
+    mode,
+    lightPct: result.board?.lightPct ?? null,
+    lightCalibrated: result.board?.lightCalibrated ?? null,
+    status,
+    message: result.message,
+    checked_at: result.checkedAt.toISOString(),
+  };
+}
+
+// ---- The firmware OTA trigger (Paulo, 2027-01-01) ----
+//
+// Amora compiles the firmware, hosts the .bin over HTTPS (e.g. a
+// GitHub release) and calls updateFirmware with the exact URL and the
+// .bin's SHA-256; this publishes ota=<url>|<sha256> and the board
+// (firmware v1.3.2+) downloads it into the inactive OTA partition,
+// only finalizing and rebooting if the hash matches. The board's own
+// brakes stay in force: 5-minute deadline, 10-minute cooldown between
+// attempts, local-network URLs refused, a second command during a
+// download rejected. Confirmation here is the start, not the finish:
+// ota="downloading" (with ota_progress) in the republished state.
+// Whoever holds the MQTT credential can command an OTA — the hash
+// proves integrity, not authorship — which is why the action is
+// owner/agent-only and the command is never retained.
+
+type FirmwareUpdateResult = {
+  ok: boolean;
+  started: boolean;
+  status:
+    | "started"
+    | "completed"
+    | "sent-unconfirmed"
+    | "rejected"
+    | "already-downloading"
+    | "unsupported-firmware"
+    | "board-offline"
+    | "invalid-request"
+    | "auth-error"
+    | "no-permission"
+    | "network-error"
+    | "timeout"
+    | "broker-busy"
+    | "not-configured"
+    | "throttled";
+  message: string;
+  firmwareBefore: string | null;
+  expectedVersion: string | null;
+  ota: "idle" | "downloading" | "error" | null;
+  otaProgress: number | null;
+  otaError: string | null;
+  secretsSource: "nvs" | "secrets_h" | "none" | null;
+  checked_at: string;
+};
+
+// Mirrors the firmware's own otaHostAllowed anti-SSRF check, so a URL
+// the board would silently ignore is refused here with a reason
+// instead: HTTPS only, no userinfo, no localhost/*.local, no IPv6
+// literal, no private/loopback/link-local/CGNAT/reserved IPv4 literal.
+// (A public name resolving to a private address is not covered, on
+// either side — documented residual risk in the firmware README.)
+function otaUrlProblem(url: string): string | null {
+  if (url.length >= 384) {
+    return "a URL passa do limite de 383 caracteres que a placa aceita";
+  }
+  if (/[\s"|]/.test(url)) {
+    return "a URL contém espaço, aspas ou |, que a placa recusa";
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return "a URL não é uma URL válida";
+  }
+  if (parsed.protocol !== "https:") return "a URL precisa ser HTTPS";
+  if (parsed.username || parsed.password) {
+    return "a URL não pode conter usuário/senha";
+  }
+  if (parsed.hash) return "a URL não pode conter fragmento (#...)";
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host.length >= 128) return "a URL não tem um host válido";
+  if (host.startsWith("[")) return "a placa recusa IP IPv6 literal na URL";
+  if (host === "localhost" || host.endsWith(".local")) {
+    return "a placa recusa URL de rede local (localhost/.local)";
+  }
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4) {
+    const octets = ipv4.slice(1).map(Number);
+    if (octets.some((o) => o > 255)) return "o IP da URL é inválido";
+    const [a = 0, b = 0] = octets;
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 169 && b === 254) ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      a >= 224
+    ) {
+      return "a placa recusa URL com IP de rede local/privada";
+    }
+  }
+  return null;
+}
+
+async function performFirmwareUpdate(
+  ctx: Ctx,
+  args: { url: string; sha256: string; expectedVersion?: string },
+): Promise<FirmwareUpdateResult> {
+  const expectedVersion = args.expectedVersion?.trim() || null;
+  const base = {
+    firmwareBefore: null,
+    expectedVersion,
+    ota: null,
+    otaProgress: null,
+    otaError: null,
+    secretsSource: null,
+  } as const;
+  const problem = otaUrlProblem(args.url.trim());
+  if (problem) {
+    return {
+      ...base,
+      ok: false,
+      started: false,
+      status: "invalid-request",
+      message: `Atualização não disparada: ${problem}. Corrija a URL do .bin e peça de novo.`,
+      checked_at: new Date().toISOString(),
+    };
+  }
+  const result = await performBoardCommand(ctx, {
+    purpose: "disparar a atualização do firmware",
+    // The privileged side waits up to ~20s for ota="downloading".
+    leaseExtraMs: 30000,
+    invoke: (config) =>
+      ctx.executePrivileged(privileged.sendOtaCommand, {
+        username: config.username,
+        password: config.password,
+        url: args.url.trim(),
+        sha256: args.sha256.trim().toLowerCase(),
+        expectedVersion,
+      }),
+  });
+  const status: FirmwareUpdateResult["status"] =
+    result.outcome === "ok" ? "started" : result.outcome;
+  return {
+    ok: status === "started" || status === "completed",
+    started: status === "started" || status === "completed",
+    status,
+    message: result.message,
+    firmwareBefore: result.firmwareBefore ?? result.board?.firmware ?? null,
+    expectedVersion,
+    ota: result.board?.ota ?? null,
+    otaProgress: result.board?.otaProgress ?? null,
+    otaError: result.board?.otaError ?? null,
+    secretsSource: result.board?.secretsSource ?? null,
+    checked_at: result.checkedAt.toISOString(),
   };
 }
 
@@ -1011,13 +1431,14 @@ async function performDisplayCommandGated(
 
 // History periods and chart resolutions. Two layers: minute samples
 // retained 30 days; hourly aggregates retained 3 years. The panel UI
-// offers 1h/12h/24h/7d windows that o dono pans back through time; the longer periods stay available to
+// offers 1h/12h/24h/7d windows that Paulo pans back through time (drag,
+// buttons, keys — 2026-12-30); the longer periods stay available to
 // action callers. A panned window that starts before the minute
 // layer's 30-day horizon is served from the hourly layer instead
 // (bucket clamped to at least 1h), so old history stays complete
 // rather than half gap. Stats (min/max/average, sample count) always
 // come from the raw layer rows, never from the bucketed points.
-// Panel resolutions: 1, 5 and 15 minutes and
+// Panel resolutions (Paulo, 2026-12-30): 1, 5 and 15 minutes and
 // 1 hour, the same in every UI window — switching window never
 // resets the chosen resolution. The 1-day resolution he asked for
 // was eliminated right after, at his request, and 10 minutes became
@@ -1094,15 +1515,19 @@ const historyResponse = z.object({
       temperatureC: z.number(),
       humidityPct: z.number(),
       pressureHpa: z.number(),
+      // Null where the bucket has no light sample (recorded before
+      // firmware v1.5.0): an honest gap in the light series.
+      lightPct: z.number().nullable(),
     }),
   ),
   stats: z.object({
     temperatureC: metricStats,
     humidityPct: metricStats,
     pressureHpa: metricStats,
+    lightPct: metricStats,
   }),
   // When the period's raw minimum/maximum of each metric happened, so
-  // the chart can mark them with their time. From
+  // the chart can mark them with their time (Paulo, 2026-12-30). From
   // the minute layer the time is the sample's; from the hourly layer it
   // is the start of the hour that holds the extreme.
   extremes: z.object({
@@ -1118,8 +1543,12 @@ const historyResponse = z.object({
       min: z.object({ value: z.number(), at: z.string() }).nullable(),
       max: z.object({ value: z.number(), at: z.string() }).nullable(),
     }),
+    lightPct: z.object({
+      min: z.object({ value: z.number(), at: z.string() }).nullable(),
+      max: z.object({ value: z.number(), at: z.string() }).nullable(),
+    }),
   }),
-  // Daily min/max/average per metric, for
+  // Daily min/max/average per metric (Paulo's idea, 2026-12-30), for
   // every period — the cursor box shows the pointed day's extremes in
   // 1h and 24h too. Derived
   // from the hourly aggregates layer, grouped by calendar day in
@@ -1137,13 +1566,14 @@ const historyResponse = z.object({
       temperatureC: metricStats,
       humidityPct: metricStats,
       pressureHpa: metricStats,
+      lightPct: metricStats,
     }),
   ),
 });
 
 type DailyExtreme = z.infer<typeof historyResponse>["daily"][number];
 
-// Calendar days are the owner's days: America/Sao_Paulo, not UTC. Hour
+// Calendar days are Paulo's days: America/Sao_Paulo, not UTC. Hour
 // buckets align with local midnight (whole-hour offset), so grouping
 // hourly aggregates by their local date gives exact daily extremes.
 const DAILY_TIME_ZONE = "America/Sao_Paulo";
@@ -1238,6 +1668,10 @@ async function loadDailyExtremes(
     pressureSum: number;
     pressureMin: number;
     pressureMax: number;
+    lightSamples: number;
+    lightSum: number;
+    lightMin: number | null;
+    lightMax: number | null;
   };
   const byDay = new Map<string, Acc>();
   for (const row of rows) {
@@ -1256,6 +1690,10 @@ async function loadDailyExtremes(
         pressureSum: row.pressureSum,
         pressureMin: row.pressureMin,
         pressureMax: row.pressureMax,
+        lightSamples: row.lightSamples,
+        lightSum: row.lightSum ?? 0,
+        lightMin: row.lightMin,
+        lightMax: row.lightMax,
       });
     } else {
       acc.samples += row.samples;
@@ -1269,6 +1707,20 @@ async function loadDailyExtremes(
       acc.pressureSum += row.pressureSum;
       acc.pressureMin = Math.min(acc.pressureMin, row.pressureMin);
       acc.pressureMax = Math.max(acc.pressureMax, row.pressureMax);
+      acc.lightSamples += row.lightSamples;
+      acc.lightSum += row.lightSum ?? 0;
+      if (row.lightMin !== null) {
+        acc.lightMin =
+          acc.lightMin === null
+            ? row.lightMin
+            : Math.min(acc.lightMin, row.lightMin);
+      }
+      if (row.lightMax !== null) {
+        acc.lightMax =
+          acc.lightMax === null
+            ? row.lightMax
+            : Math.max(acc.lightMax, row.lightMax);
+      }
     }
   }
   return [...byDay.entries()].map(([date, acc]) => {
@@ -1296,6 +1748,11 @@ async function loadDailyExtremes(
         max: acc.pressureMax,
         avg: acc.samples > 0 ? acc.pressureSum / acc.samples : null,
       },
+      lightPct: {
+        min: acc.lightMin,
+        max: acc.lightMax,
+        avg: acc.lightSamples > 0 ? acc.lightSum / acc.lightSamples : null,
+      },
     };
   });
 }
@@ -1303,7 +1760,7 @@ async function loadDailyExtremes(
 export const Actions = {
   getClimateStatus: defineAction({
     description:
-      "Returns the last real reading from the owner's ESP32-S3 + BME280 sensor (temperature °C, humidity %, pressure hPa, estimated altitude, online/offline, when it was received), board health when the firmware publishes it (RSSI, uptime, heap; from firmware v0.2.0 also chip temperature °C, last reset reason, MQTT/Wi-Fi reconnect and sensor error counters, Wi-Fi channel/IP and firmware version — null while the board is on v0.1.0, and owner-only), recent history for trends, the history buffer summary (minute samples retained 30 days, hourly aggregates retained 3 years), and whether live MQTT reading is configured and healthy. History is sampled once per minute in the background; use getHistory for 1h/12h/24h/7d windows (pannable into the past with endAtMs; 30d/1y/3y also accepted). When the stored reading is stale it first re-reads the sensor live, so the answer is never frozen just because the panel screen is closed. The reading's displayOn says whether the station's OLED display is on (firmware v1.2.0+; null on older firmware) — use setDisplay when the owner asks to turn the display on or off, by voice or chat; that is the only command this Space sends. Values are stored and returned raw (full sensor resolution, so averages stay exact), but the display rule is that everything shown or spoken uses one decimal place only — round temperature, humidity, pressure, altitude and dew point to one decimal when reporting them.",
+      "Returns the last real reading from Paulo's ESP32-S3 + BME280 sensor (temperature °C, humidity %, pressure hPa, estimated altitude, online/offline, when it was received), board health when the firmware publishes it (RSSI, uptime, heap; from firmware v0.2.0 also chip temperature °C, last reset reason, MQTT/Wi-Fi reconnect and sensor error counters, Wi-Fi channel/IP and firmware version — null while the board is on v0.1.0, and owner-only), recent history for trends, the history buffer summary (minute samples retained 30 days, hourly aggregates retained 3 years), and whether live MQTT reading is configured and healthy. History is sampled once per minute in the background; use getHistory for 1h/12h/24h/7d windows (pannable into the past with endAtMs; 30d/1y/3y also accepted). When the stored reading is stale it first re-reads the sensor live, so the answer is never frozen just because the panel screen is closed. The reading's displayOn says whether the station's OLED display is on (firmware v1.2.0+; null on older firmware) — use setDisplay when Paulo asks to turn the display on or off, by voice or chat. From firmware v1.3.2+/v1.4.0 the reading also carries the OTA and honest-health fields (owner-only, null on older firmware): ota (idle/downloading/error) with otaProgress (0-100 while downloading) and otaError, health (healthy only with a fresh reading; ota while updating, stale when the measurement is over 60s old, time_unsynced, degraded), readingAgeS (the measurement's real age in seconds), and secretsSource (nvs = credentials stored on the board so a generic secretless .bin is safe to OTA; secrets_h = compiled in; none) — use updateFirmware to trigger an automatic OTA when Paulo asks for a firmware update, and poll this status to follow otaProgress and confirm the board returns on the new firmware version. From firmware v1.5.0 the reading also carries the ambient light from the LDR on GPIO4: lightPct (0-100%, one decimal), lightRaw (ADC 0-4095) and lightCalibrated — while lightCalibrated is false, lightPct is only the raw fraction of the ADC scale, so say it is uncalibrated and never present it as calibrated light; all three are null on older firmware. Use calibrateLight when Paulo asks to calibrate the light (dark/full light) or erase that calibration. Those are the only commands this Space sends. Values are stored and returned raw (full sensor resolution, so averages stay exact), but Paulo decided on 2026-12-30 that everything shown or spoken uses one decimal place only — round temperature, humidity, pressure, altitude, dew point and light percentage to one decimal when reporting them to him.",
     request: z.object({}),
     response: statusResponse,
     privileged: [privileged.readSensorState],
@@ -1332,7 +1789,7 @@ export const Actions = {
 
   refreshSensorState: defineAction({
     description:
-      "Reads the sensor board's real retained state (temperature, humidity, pressure, display on/off, online/offline) from MQTTY in the Space backend using the saved esp32-clima credential, stores it with its received time, and reports exactly why if the read fails. Owner only; this read never publishes.",
+      "Reads the sensor board's real retained state (temperature, humidity, pressure, ambient light, display on/off, online/offline) from MQTTY in the Space backend using the saved esp32-clima credential, stores it with its received time, and reports exactly why if the read fails. Owner only; this read never publishes.",
     request: z.object({ force: z.boolean().optional() }),
     response: z.object({
       status: z.enum([
@@ -1360,7 +1817,7 @@ export const Actions = {
 
   setDisplay: defineAction({
     description:
-      "Turns the OLED display (SSD1306) on the owner's ESP32-S3 climate station on or off — use this when the owner asks, by voice or chat, to turn the station display on or off (\"desliga o display\", \"liga a telinha\"). Publishes display=on/off to esp32-clima/cmd from the Space backend with the saved esp32-clima credential, never retained, and waits for the board to confirm through display_on in its republished state (firmware v1.2.0+). Returns ok/confirmed, the board's confirmed displayOn (null when the firmware does not report it), and a Portuguese message saying exactly what happened — relay that outcome honestly: confirmed only when confirmed=true; board-offline means the command was not sent; sent-unconfirmed usually means older firmware. Owner or the owner's own agent only.",
+      "Turns the OLED display (SSD1306) on Paulo's ESP32-S3 climate station on or off — use this when Paulo asks, by voice or chat, to turn the station display on or off (\"desliga o display\", \"liga a telinha\"). Publishes display=on/off to esp32-clima/cmd from the Space backend with the saved esp32-clima credential, never retained, and waits for the board to confirm through display_on in its republished state (firmware v1.2.0+). Returns ok/confirmed, the board's confirmed displayOn (null when the firmware does not report it), and a Portuguese message saying exactly what happened — relay that outcome honestly: confirmed only when confirmed=true; board-offline means the command was not sent; sent-unconfirmed usually means older firmware. Owner or Paulo's own agent only.",
     request: z.object({ on: z.boolean() }),
     response: z.object({
       ok: z.boolean(),
@@ -1388,9 +1845,95 @@ export const Actions = {
     },
   }),
 
+  calibrateLight: defineAction({
+    description:
+      "Calibrates the ambient-light LDR on Paulo's ESP32-S3 climate station (firmware v1.5.0+) — use this when Paulo asks, by voice or chat, to calibrate the light (\"calibra o escuro\", \"calibra o claro\", \"apaga a calibração da luz\"). mode=\"dark\" records the current light as 0% (he must keep the sensor in total darkness until it confirms), mode=\"light\" records it as 100% (full light on the sensor until it confirms), mode=\"reset\" erases the calibration stored in the board's NVS. Publishes light=cal_dark / light=cal_light / light=cal_reset to esp32-clima/cmd from the Space backend with the saved esp32-clima credential, never retained, and waits for the board to republish its state. Returns ok/confirmed, the board's lightPct (one decimal when reporting) and lightCalibrated, and a Portuguese message — relay it honestly: confirmed only when confirmed=true (calibrated with the percentage at the calibrated end, or uncalibrated after a reset); sent-unconfirmed usually means only the first calibration point was recorded (the other point is still missing, so lightCalibrated stays false) or the board refused the point because dark and light are too close together (it keeps a minimum span) — tell Paulo to keep the condition and calibrate the other point, or redo it with a bigger dark/light difference; unsupported-firmware means pre-v1.5.0 and the command was not sent; board-offline means not sent. Owner or Paulo's own agent only.",
+    request: z.object({ mode: z.enum(["dark", "light", "reset"]) }),
+    response: z.object({
+      ok: z.boolean(),
+      confirmed: z.boolean(),
+      mode: z.enum(["dark", "light", "reset"]),
+      lightPct: z.number().nullable(),
+      lightCalibrated: z.boolean().nullable(),
+      status: z.enum([
+        "ok",
+        "sent-unconfirmed",
+        "board-offline",
+        "unsupported-firmware",
+        "auth-error",
+        "no-permission",
+        "network-error",
+        "timeout",
+        "broker-busy",
+        "not-configured",
+        "throttled",
+      ]),
+      message: z.string(),
+      checked_at: z.string(),
+    }),
+    privileged: [privileged.sendLightCommand],
+    async handler(ctx, args): Promise<LightCommandResult> {
+      requireOwnerOrAgent(ctx);
+      return performLightCommand(ctx, args.mode);
+    },
+  }),
+
+  updateFirmware: defineAction({
+    description:
+      "Triggers an automatic OTA firmware update on Paulo's ESP32-S3 climate station — use this only when Paulo has asked for that firmware update (he asked on 2027-01-01 for Amora to store, compile, generate the .bin and do the OTA fully automatically). First compile the firmware and host the resulting .bin at a public HTTPS URL (e.g. a GitHub release asset), then pass that exact url (max 383 chars, no local-network/private-IP/localhost host — the board refuses those), the .bin's SHA-256 as 64 hex chars in sha256, and expectedVersion (the new firmware version string, e.g. \"1.4.1\") when known. Publishes ota=<url>|<sha256> to esp32-clima/cmd from the Space backend with the saved esp32-clima credential, never retained; the board (firmware v1.3.2+) downloads the .bin into its inactive OTA partition and only finalizes and reboots if the SHA-256 matches, so a wrong hash or URL leaves it running the current firmware. Before calling, check getClimateStatus: a generic secretless .bin is only safe when the reading's secretsSource is \"nvs\" (credentials stored on the board, firmware v1.4.0+); if it is \"secrets_h\" or null, the .bin must carry Paulo's real secrets.h or the board loses Wi-Fi/MQTT until reflashed via USB — never OTA a dummy-secrets build in that state. Returns ok/started, status (started = board confirmed ota=\"downloading\"; completed = it already came back on expectedVersion; rejected = board refused, e.g. its 10-minute cooldown between OTA attempts, see otaError; already-downloading; unsupported-firmware = pre-v1.3.2, update via USB first; board-offline = command not sent; sent-unconfirmed = sent but no confirmation seen), firmwareBefore, the board's ota/otaProgress/otaError/secretsSource, and a Portuguese message — relay that outcome honestly. After started, poll getClimateStatus (ota/otaProgress while downloading, health \"ota\") until availability returns and firmware equals expectedVersion with ota \"idle\"; the download deadline on the board is 5 minutes. Owner or Paulo's own agent only.",
+    request: z.object({
+      url: z.string().trim().min(9).max(383),
+      sha256: z
+        .string()
+        .trim()
+        .regex(/^[0-9a-fA-F]{64}$/, "sha256 precisa ter 64 caracteres hexadecimais"),
+      expectedVersion: z
+        .string()
+        .trim()
+        .min(1)
+        .max(32)
+        .regex(/^[A-Za-z0-9][A-Za-z0-9.+-]*$/)
+        .optional(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      started: z.boolean(),
+      status: z.enum([
+        "started",
+        "completed",
+        "sent-unconfirmed",
+        "rejected",
+        "already-downloading",
+        "unsupported-firmware",
+        "board-offline",
+        "invalid-request",
+        "auth-error",
+        "no-permission",
+        "network-error",
+        "timeout",
+        "broker-busy",
+        "not-configured",
+        "throttled",
+      ]),
+      message: z.string(),
+      firmwareBefore: z.string().nullable(),
+      expectedVersion: z.string().nullable(),
+      ota: z.enum(["idle", "downloading", "error"]).nullable(),
+      otaProgress: z.number().nullable(),
+      otaError: z.string().nullable(),
+      secretsSource: z.enum(["nvs", "secrets_h", "none"]).nullable(),
+      checked_at: z.string(),
+    }),
+    privileged: [privileged.sendOtaCommand],
+    async handler(ctx, args): Promise<FirmwareUpdateResult> {
+      requireOwnerOrAgent(ctx);
+      return performFirmwareUpdate(ctx, args);
+    },
+  }),
+
   getHistory: defineAction({
     description:
-      "Returns the owner's sensor history for a window (1h, 12h, 24h, 7d, 30d, 1y or 3y; the panel UI offers 1h/12h/24h/7d) with an optional chart resolution in minutes (bucketMinutes; the panel offers 1, 5, 15 and 60 in every window; sensible default per period) and an optional endAtMs (epoch ms) to pan the window into the past — omit it for the live window ending now; the response's isCurrent says which. Two layers: minute samples retained 30 days, hourly aggregates (avg/min/max) retained 3 years; a window starting before the minute layer's horizon is served from the hourly layer with bucketMinutes clamped to at least 60. Returns chart points (bucket averages), the raw sample count in the window, raw min/max/average per metric, when each metric's raw window minimum/maximum happened (extremes), and daily min/max/average per metric (temperature °C, humidity %, pressure hPa) by America/Sao_Paulo calendar day for every window, derived from the hourly aggregates; the current day is marked partial. Missing minutes/hours/days are real gaps (board offline or read failed) and are never interpolated. Values are raw/full-resolution; when reporting temperature, humidity or pressure to o dono, round to one decimal place.",
+      "Returns Paulo's sensor history for a window (1h, 12h, 24h, 7d, 30d, 1y or 3y; the panel UI offers 1h/12h/24h/7d) with an optional chart resolution in minutes (bucketMinutes; the panel offers 1, 5, 15 and 60 in every window; sensible default per period) and an optional endAtMs (epoch ms) to pan the window into the past — omit it for the live window ending now; the response's isCurrent says which. Two layers: minute samples retained 30 days, hourly aggregates (avg/min/max) retained 3 years; a window starting before the minute layer's horizon is served from the hourly layer with bucketMinutes clamped to at least 60. Returns chart points (bucket averages), the raw sample count in the window, raw min/max/average per metric, when each metric's raw window minimum/maximum happened (extremes), and daily min/max/average per metric (temperature °C, humidity %, pressure hPa, ambient light % from the LDR — lightPct is null in points/stats/extremes/daily recorded before firmware v1.5.0, an honest gap) by America/Sao_Paulo calendar day for every window, derived from the hourly aggregates; the current day is marked partial. Missing minutes/hours/days are real gaps (board offline or read failed) and are never interpolated. Values are raw/full-resolution; when reporting temperature, humidity, pressure or light percentage to Paulo, round to one decimal place (his decision, 2026-12-30).",
     request: z.object({
       period: z.enum(["1h", "12h", "24h", "7d", "30d", "1y", "3y"]),
       bucketMinutes: z.number().int().min(1).max(43200).optional(),
@@ -1428,7 +1971,7 @@ export const Actions = {
       const bucketMinutes =
         source === "hourly" ? Math.max(60, pickedBucket) : pickedBucket;
       const bucketMs = bucketMinutes * 60000;
-      // Buckets align to the owner's clock (America/Sao_Paulo, UTC-3, no
+      // Buckets align to Paulo's clock (America/Sao_Paulo, UTC-3, no
       // DST since 2019), so a 1-day resolution point is his calendar
       // day — the same day the daily min/average/max box shows — not
       // a UTC day starting at 21:00 local. The offset is a whole
@@ -1448,6 +1991,7 @@ export const Actions = {
             temperatureC: sql<number>`avg(${schema.readings.temperatureC})`,
             humidityPct: sql<number>`avg(${schema.readings.humidityPct})`,
             pressureHpa: sql<number>`avg(${schema.readings.pressureHpa})`,
+            lightPct: sql<number | null>`avg(${schema.readings.lightPct})`,
           })
           .from(schema.readings)
           .where(and(gte(schema.readings.receivedAt, start), lte(schema.readings.receivedAt, end)))
@@ -1467,6 +2011,9 @@ export const Actions = {
             pressMin: sql<number | null>`min(${schema.readings.pressureHpa})`,
             pressMax: sql<number | null>`max(${schema.readings.pressureHpa})`,
             pressAvg: sql<number | null>`avg(${schema.readings.pressureHpa})`,
+            lightMin: sql<number | null>`min(${schema.readings.lightPct})`,
+            lightMax: sql<number | null>`max(${schema.readings.lightPct})`,
+            lightAvg: sql<number | null>`avg(${schema.readings.lightPct})`,
           })
           .from(schema.readings)
           .where(and(gte(schema.readings.receivedAt, start), lte(schema.readings.receivedAt, end)));
@@ -1474,16 +2021,27 @@ export const Actions = {
           column:
             | typeof schema.readings.temperatureC
             | typeof schema.readings.humidityPct
-            | typeof schema.readings.pressureHpa,
+            | typeof schema.readings.pressureHpa
+            | typeof schema.readings.lightPct,
           order: typeof asc | typeof desc,
         ) => {
           const [row] = await db
             .select({ value: column, at: schema.readings.receivedAt })
             .from(schema.readings)
-            .where(and(gte(schema.readings.receivedAt, start), lte(schema.readings.receivedAt, end)))
+            .where(
+              and(
+                gte(schema.readings.receivedAt, start),
+                lte(schema.readings.receivedAt, end),
+                // Light is nullable (pre-v1.5.0 samples): an extreme
+                // must come from a row that actually recorded it.
+                isNotNull(column),
+              ),
+            )
             .orderBy(order(column))
             .limit(1);
-          return row ? { value: row.value, at: row.at.toISOString() } : null;
+          return row && row.value !== null
+            ? { value: row.value, at: row.at.toISOString() }
+            : null;
         };
         const extremes = {
           temperatureC: {
@@ -1497,6 +2055,10 @@ export const Actions = {
           pressureHpa: {
             min: await extremeOf(schema.readings.pressureHpa, asc),
             max: await extremeOf(schema.readings.pressureHpa, desc),
+          },
+          lightPct: {
+            min: await extremeOf(schema.readings.lightPct, asc),
+            max: await extremeOf(schema.readings.lightPct, desc),
           },
         };
         return {
@@ -1516,6 +2078,7 @@ export const Actions = {
             temperatureC: row.temperatureC,
             humidityPct: row.humidityPct,
             pressureHpa: row.pressureHpa,
+            lightPct: row.lightPct,
           })),
           stats: {
             temperatureC: {
@@ -1532,6 +2095,11 @@ export const Actions = {
               min: stats?.pressMin ?? null,
               max: stats?.pressMax ?? null,
               avg: stats?.pressAvg ?? null,
+            },
+            lightPct: {
+              min: stats?.lightMin ?? null,
+              max: stats?.lightMax ?? null,
+              avg: stats?.lightAvg ?? null,
             },
           },
           extremes,
@@ -1550,6 +2118,7 @@ export const Actions = {
           temperatureC: sql<number>`sum(${agg.temperatureSum}) / sum(${agg.samples})`,
           humidityPct: sql<number>`sum(${agg.humiditySum}) / sum(${agg.samples})`,
           pressureHpa: sql<number>`sum(${agg.pressureSum}) / sum(${agg.samples})`,
+          lightPct: sql<number | null>`case when coalesce(sum(${agg.lightSamples}), 0) > 0 then sum(${agg.lightSum}) / sum(${agg.lightSamples}) end`,
         })
         .from(agg)
         .where(and(gte(agg.hourStart, start), lt(agg.hourStart, end)))
@@ -1569,6 +2138,9 @@ export const Actions = {
           pressMin: sql<number | null>`min(${agg.pressureMin})`,
           pressMax: sql<number | null>`max(${agg.pressureMax})`,
           pressAvg: sql<number | null>`sum(${agg.pressureSum}) / sum(${agg.samples})`,
+          lightMin: sql<number | null>`min(${agg.lightMin})`,
+          lightMax: sql<number | null>`max(${agg.lightMax})`,
+          lightAvg: sql<number | null>`case when coalesce(sum(${agg.lightSamples}), 0) > 0 then sum(${agg.lightSum}) / sum(${agg.lightSamples}) end`,
         })
         .from(agg)
         .where(and(gte(agg.hourStart, start), lt(agg.hourStart, end)));
@@ -1579,16 +2151,22 @@ export const Actions = {
           | typeof agg.humidityMin
           | typeof agg.humidityMax
           | typeof agg.pressureMin
-          | typeof agg.pressureMax,
+          | typeof agg.pressureMax
+          | typeof agg.lightMin
+          | typeof agg.lightMax,
         order: typeof asc | typeof desc,
       ) => {
         const [row] = await db
           .select({ value: column, at: agg.hourStart })
           .from(agg)
-          .where(and(gte(agg.hourStart, start), lt(agg.hourStart, end)))
+          .where(
+            and(gte(agg.hourStart, start), lt(agg.hourStart, end), isNotNull(column)),
+          )
           .orderBy(order(column))
           .limit(1);
-        return row ? { value: row.value, at: row.at.toISOString() } : null;
+        return row && row.value !== null
+          ? { value: row.value, at: row.at.toISOString() }
+          : null;
       };
       const extremes = {
         temperatureC: {
@@ -1602,6 +2180,10 @@ export const Actions = {
         pressureHpa: {
           min: await hourlyExtremeOf(agg.pressureMin, asc),
           max: await hourlyExtremeOf(agg.pressureMax, desc),
+        },
+        lightPct: {
+          min: await hourlyExtremeOf(agg.lightMin, asc),
+          max: await hourlyExtremeOf(agg.lightMax, desc),
         },
       };
       return {
@@ -1625,6 +2207,7 @@ export const Actions = {
           temperatureC: row.temperatureC,
           humidityPct: row.humidityPct,
           pressureHpa: row.pressureHpa,
+          lightPct: row.lightPct,
         })),
         stats: {
           temperatureC: {
@@ -1642,6 +2225,11 @@ export const Actions = {
             max: stats?.pressMax ?? null,
             avg: stats?.pressAvg ?? null,
           },
+          lightPct: {
+            min: stats?.lightMin ?? null,
+            max: stats?.lightMax ?? null,
+            avg: stats?.lightAvg ?? null,
+          },
         },
         extremes,
         daily,
@@ -1658,7 +2246,7 @@ export const Actions = {
   // whoever calls it. This recorder never publishes.
   recordHistorySample: defineAction({
     description:
-      "Records one history sample (temperature, humidity, pressure) for the current minute into the rolling 30-day minute buffer and the current hour's aggregate (retained 3 years), reading the sensor's retained MQTT state in the backend with the saved esp32-clima credential. Scheduled every minute so history accumulates with the panel closed; if the board is offline, the sensor is silent, or the read fails, that minute stays an honest gap and the response says why. Also prunes minute samples older than 30 days and hourly aggregates older than 3 years.",
+      "Records one history sample (temperature, humidity, pressure and, from firmware v1.5.0, ambient light percentage) for the current minute into the rolling 30-day minute buffer and the current hour's aggregate (retained 3 years), reading the sensor's retained MQTT state in the backend with the saved esp32-clima credential. Scheduled every minute so history accumulates with the panel closed; if the board is offline, the sensor is silent, or the read fails, that minute stays an honest gap and the response says why. Also prunes minute samples older than 30 days and hourly aggregates older than 3 years.",
     request: z.object({}),
     response: z.object({
       sampled: z.boolean(),
@@ -1793,7 +2381,7 @@ export const Actions = {
 
   saveLiveConfig: defineAction({
     description:
-      "Saves the esp32-clima MQTTY credential o dono pasted into the panel for backend sensor reading and the display on/off command (owner only; the password is never shown back nor sent to the browser).",
+      "Saves the esp32-clima MQTTY credential Paulo pasted into the panel for backend sensor reading, the display on/off command, the light calibration command and the firmware OTA trigger (owner only; the password is never shown back nor sent to the browser).",
     request: z.object({
       username: z.string().trim().min(1).max(128),
       password: z.string().trim().min(1).max(256),

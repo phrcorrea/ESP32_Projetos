@@ -1,5 +1,5 @@
 /*
-  ESP32-S3 + BME280 + OLED SSD1306 + MQTT/TLS - v1.3.2
+  ESP32-S3 + BME280 + OLED SSD1306 + MQTT/TLS - v1.5.0
 
   Estacao de clima: le temperatura, umidade e pressao barometrica
   do BME280 por I2C e publica o estado retido via MQTT/TLS para
@@ -10,6 +10,7 @@
     esp32-clima/availability  online/offline retido (Last Will)
     esp32-clima/cmd           comandos, nunca retidos:
                               status | interval=5..3600 | display=on | display=off
+                              light=cal_dark | light=cal_light | light=cal_reset
                               ota=<url-https>|<sha256-hex-64>
 
   OTA: baixa o .bin por HTTPS e grava na particao inativa, mas
@@ -21,12 +22,44 @@
   Freios: prazo total de 5 min, cooldown de 10 min entre
   tentativas, URL de rede local recusada, heap minimo checado
   e segundo comando durante o download rejeitado.
-  Risco residual, sem maquiagem: o .bin carrega os segredos
-  compilados e quem tiver a credencial MQTT pode comandar um
-  OTA. A mitigacao de fundo (segredos na NVS + assinatura do
-  binario) fica para uma versao futura. Detalhes no README.
+  Download sem Content-Length (chunked, desde a v1.4.1):
+  aceito, com limite duro pelo tamanho da particao OTA e o
+  mesmo prazo e hash; o progresso sai em KB baixados, sem %
+  inventado.
+  Segredos na NVS (v1.4.0): na primeira boot com secrets.h
+  real, as credenciais (Wi-Fi e MQTT) sao gravadas na NVS
+  (namespace "clima") e passam a valer de la. Binario generico
+  (sem secrets.h ou com dummy marcado SECRETS_ARE_DUMMY) nunca
+  apaga nem sobrescreve segredo bom: placeholder nao grava na
+  NVS. Assim o OTA automatico usa .bin sem segredo nenhum.
+  ATENCAO: a PRIMEIRA instalacao da v1.4.0 precisa ser um build
+  com secrets.h real (USB ou OTA compilado pelo dono); instalar
+  direto o generico sobre a v1.3.2 deixa a placa sem
+  credenciais ate regravar via USB. O estado publica
+  "secrets_source" (nvs|secrets_h|none), sem vazar valor.
+  Reset de credenciais: segurar o botao BOOT por 10 s com a
+  placa ligada limpa a NVS e reinicia (acesso fisico); depois
+  regravar via USB com o secrets.h novo. Nao ha comando MQTT
+  de reset de proposito (ver README).
+  Risco residual, sem maquiagem: quem tiver a credencial MQTT
+  pode comandar um OTA com o binario que quiser (o hash prova
+  integridade, nao autoria; assinatura fica para o futuro) e
+  um build com secrets.h real continua carregando os segredos
+  compilados. Detalhes no README.
   Exige esquema de particoes com slots OTA (a primeira gravacao
   com OTA e via USB).
+
+  Iluminacao ambiente (v1.5.0): LDR em divisor de tensao
+  (3V3 -> LDR -> GPIO4/ADC1 -> resistor de 10k -> GND; mais
+  luz = tensao maior no pino). Publica "light_raw" (0..4095),
+  "light_pct" e "light_calibrated". Calibracao de dois pontos
+  (escuro total = 0%, luz total = 100%) pelos comandos
+  light=cal_dark / light=cal_light, guardada na NVS (namespace
+  proprio "clima-ldr", sobrevive a OTA e ao reset de
+  credenciais). Sem calibracao valida, light_pct e apenas a
+  fracao bruta da escala do ADC e light_calibrated=false:
+  nunca apresentado como percentual de luz de verdade.
+  light=cal_reset apaga a calibracao.
 
   Display OLED SSD1306 0,96" 128x64 (opcional), no mesmo
   barramento I2C do BME280 (0x3C, com busca em 0x3D): mostra
@@ -45,13 +78,14 @@
     - Adafruit SSD1306
     - Adafruit GFX Library (dependencia)
     - PubSubClient (Nick O'Leary)
-  HTTPClient, Update e mbedtls ja vem no core ESP32 do
-  Arduino IDE; nada a instalar para o OTA.
+  HTTPClient, Update, Preferences (NVS) e mbedtls ja vem no
+  core ESP32 do Arduino IDE; nada a instalar para o OTA/NVS.
 
   Placa: ESP32-S3 N16R8, Flash 16MB, PSRAM OPI,
   USB CDC On Boot Enabled, Monitor Serial em 115200.
-  Segredos ficam somente em secrets.h (nao versionar).
-  Detalhes no README.md do projeto.
+  Segredos: secrets.h local (nao versionar) so para a primeira
+  gravacao/migracao; depois vivem na NVS da placa e o firmware
+  compila e atualiza sem secrets.h. Detalhes no README.
 */
 
 #include <Arduino.h>
@@ -68,6 +102,7 @@
 #include <esp_system.h>
 #include <esp_attr.h>
 #include <HTTPClient.h>
+#include <Preferences.h>
 #include <Update.h>
 #include <mbedtls/sha256.h>
 #if __has_include(<esp_ota_ops.h>)
@@ -77,17 +112,40 @@
 
 #include "config.h"
 
+// secrets.h e OPCIONAL desde a v1.4.0: sem ele, o build e
+// generico (dummy vazio, sem segredo nenhum) e as credenciais
+// vem da NVS da placa. Com secrets.h real, a primeira boot
+// migra os valores para a NVS. Os nomes das macros nao mudam:
+// o secrets.h atual do dono compila como sempre.
 #if __has_include("secrets.h")
 #include "secrets.h"
 #else
-#error "Crie secrets.h a partir de secrets.example.h"
+#define SECRETS_ARE_DUMMY 1
 #endif
 
-#define FIRMWARE_VERSION "1.3.2"
-
+#ifndef WIFI_SSID
+#define WIFI_SSID ""
+#endif
+#ifndef WIFI_PASSWORD
+#define WIFI_PASSWORD ""
+#endif
+#ifndef MQTT_HOST
+#define MQTT_HOST ""
+#endif
+#ifndef MQTT_PORT
+#define MQTT_PORT 8883
+#endif
+#ifndef MQTT_USERNAME
+#define MQTT_USERNAME ""
+#endif
+#ifndef MQTT_PASSWORD
+#define MQTT_PASSWORD ""
+#endif
 #ifndef MQTT_TOPIC_PREFIX
 #define MQTT_TOPIC_PREFIX "esp32-clima"
 #endif
+
+#define FIRMWARE_VERSION "1.5.0"
 
 static const char MQTT_ROOT_CA[] = R"EOF(
 -----BEGIN CERTIFICATE-----
@@ -133,10 +191,13 @@ struct Reading {
   uint32_t sequence = 0;
   time_t epoch = 0;
   uint32_t readAtMs = 0;  // millis() da ultima leitura valida (0 = nunca)
+  int lightRaw = -1;      // ADC do LDR, media de amostras (-1 = ainda nao leu)
+  float lightPct = NAN;   // 0..100 (calibrado ou fracao bruta, ver lightCalibrated)
+  bool lightCalibrated = false;
 };
 
 struct Command {
-  uint8_t type;  // 1=status, 2=interval, 3=display (value 1=on, 0=off), 4=ota
+  uint8_t type;  // 1=status, 2=interval, 3=display, 4=ota, 5=light cal (value 1=dark, 2=light, 0=reset)
   int value;
   char url[384];     // somente OTA: URL HTTPS do .bin
   char sha256[65];   // somente OTA: SHA-256 esperado, 64 hex minusculos
@@ -162,6 +223,94 @@ static volatile uint32_t sensorErrors = 0;
 static bool wifiWasConnected = false;
 static bool mqttEverConnected = false;
 
+// --- LDR: iluminacao ambiente (v1.5.0) ---
+// Divisor: 3V3 -> LDR -> GPIO4 (ADC1) -> 10k -> GND.
+// GPIO4 e ADC1 (funciona com Wi-Fi ligado; ADC2 nao), nao e
+// pino de strapping, nao e USB (19/20), nao e I2C (8/9) nem
+// PSRAM octal (35/36/37). GPIO5/6/7 tambem serviriam.
+// Calibracao na NVS, namespace proprio para o reset de
+// credenciais (namespace "clima") nao apagar os pontos.
+static volatile int lightCalDark = -1;   // raw no escuro total
+static volatile int lightCalLight = -1;  // raw na luz total
+static const int LIGHT_MIN_SPAN = 200;   // span minimo p/ calibrar
+
+static bool lightCalibratedNow() {
+  return lightCalDark >= 0 && lightCalLight > lightCalDark &&
+         (lightCalLight - lightCalDark) >= LIGHT_MIN_SPAN;
+}
+
+static float lightPercent(int raw) {
+  if (raw < 0) return NAN;
+  float pct;
+  if (lightCalibratedNow()) {
+    pct = (float)(raw - lightCalDark) * 100.0f /
+          (float)(lightCalLight - lightCalDark);
+  } else {
+    pct = (float)raw * 100.0f / 4095.0f;  // fracao bruta, nao e luz calibrada
+  }
+  if (pct < 0.0f) pct = 0.0f;
+  if (pct > 100.0f) pct = 100.0f;
+  return pct;
+}
+
+// Media de 16 amostras com descarte da primeira (o ADC do
+// ESP32-S3 tem ruido e nao-linearidade; media simples ja
+// estabiliza o percentual sem esconder mudanca real).
+static int readLightRaw() {
+  (void)analogRead(LDR_ADC_PIN);
+  uint32_t sum = 0;
+  const int samples = 16;
+  for (int i = 0; i < samples; i++) {
+    sum += (uint32_t)analogRead(LDR_ADC_PIN);
+    delayMicroseconds(200);
+  }
+  return (int)(sum / samples);
+}
+
+static void loadLightCalibration() {
+  Preferences prefs;
+  if (!prefs.begin("clima-ldr", true)) return;
+  lightCalDark = prefs.getInt("cal_dark", -1);
+  lightCalLight = prefs.getInt("cal_light", -1);
+  prefs.end();
+  Serial.printf("[LDR] calibracao: escuro=%d claro=%d (%s)\n",
+                lightCalDark, lightCalLight,
+                lightCalibratedNow() ? "calibrado" : "sem calibracao valida");
+}
+
+// Aplica um ponto de calibracao com leitura fresca. Recusa
+// ponto que destruiria o span (ex.: cal_light no escuro),
+// para um comando errado nao apagar calibracao boa.
+static bool applyLightCalibration(int which) {  // 1=dark, 2=light, 0=reset
+  Preferences prefs;
+  if (which == 0) {
+    if (!prefs.begin("clima-ldr", false)) return false;
+    prefs.clear();
+    prefs.end();
+    lightCalDark = -1;
+    lightCalLight = -1;
+    Serial.println("[LDR] calibracao apagada");
+    return true;
+  }
+  int raw = readLightRaw();
+  int dark = (which == 1) ? raw : lightCalDark;
+  int light = (which == 2) ? raw : lightCalLight;
+  if (dark >= 0 && light >= 0 && light - dark < LIGHT_MIN_SPAN) {
+    Serial.printf("[LDR] calibracao recusada: span %d < %d (escuro=%d claro=%d, raw=%d)\n",
+                  light - dark, LIGHT_MIN_SPAN, dark, light, raw);
+    return false;
+  }
+  if (!prefs.begin("clima-ldr", false)) return false;
+  prefs.putInt(which == 1 ? "cal_dark" : "cal_light", raw);
+  prefs.end();
+  if (which == 1) lightCalDark = raw; else lightCalLight = raw;
+  Serial.printf("[LDR] %s calibrado em raw=%d (escuro=%d claro=%d, %s)\n",
+                which == 1 ? "escuro" : "claro", raw,
+                lightCalDark, lightCalLight,
+                lightCalibratedNow() ? "calibrado" : "falta o outro ponto");
+  return true;
+}
+
 // LED RGB da placa (GPIO48 nas DevKit ESP32-S3), controlado por
 // tarefa propria para nunca bloquear MQTT/Wi-Fi:
 // - sem Wi-Fi: pisca vermelho;
@@ -173,7 +322,8 @@ static volatile uint32_t blueFlashRequests = 0;
 // O download roda no loop(), fora da tarefa MQTT, para o MQTT
 // continuar publicando o progresso enquanto baixa.
 static volatile int otaState = 0;  // 0=idle, 1=downloading, 2=error
-static volatile int otaProgress = 0;  // 0..100 durante o download
+static volatile int otaProgress = 0;  // 0..100; -1 = total desconhecido (chunked)
+static volatile int otaDownloadedKb = 0;  // KB baixados (progresso sem total)
 static char otaError[48] = "";
 static SemaphoreHandle_t otaMutex = nullptr;
 static volatile bool otaPending = false;
@@ -291,6 +441,190 @@ static char stateTopic[96];
 static char availabilityTopic[96];
 static char clientId[48];
 
+// Credenciais em tempo de execucao (v1.4.0): preenchidas uma
+// unica vez na boot por loadCredentials(), a partir da NVS ou
+// do secrets.h compilado. Buffers estaticos de vida longa: o
+// PubSubClient guarda o ponteiro do host (setServer nao copia),
+// entao nada aqui pode ser temporario. Valores nunca sao
+// logados nem publicados; so a fonte ("secrets_source").
+static char credWifiSsid[33] = "";
+static char credWifiPassword[256] = "";
+static char credMqttHost[256] = "";
+static uint16_t credMqttPort = 8883;
+static char credMqttUsername[256] = "";
+static char credMqttPassword[256] = "";
+static char credTopicPrefix[64] = "esp32-clima";
+static const char *secretsSource = "none";  // nvs|secrets_h|none
+
+// Placeholder/dummy nunca e segredo: vazio, marcador TROQUE,
+// valores do secrets.example.h antigo ou build marcado
+// SECRETS_ARE_DUMMY nao gravam na NVS nem sao usados.
+static bool isPlaceholderValue(const char *value) {
+  if (!value || value[0] == '\0') return true;
+  if (strncmp(value, "TROQUE", 6) == 0) return true;
+  if (strcmp(value, "NOME_DA_SUA_REDE") == 0) return true;
+  if (strcmp(value, "SENHA_DA_SUA_REDE") == 0) return true;
+  if (strcmp(value, "USUARIO_DA_PLACA_CLIMA") == 0) return true;
+  if (strcmp(value, "SENHA_DA_PLACA_CLIMA") == 0) return true;
+  return false;
+}
+
+// O secrets.h compilado so conta como real se o conjunto
+// inteiro estiver preenchido de verdade e couber nos buffers
+// (nunca gravar nem usar valor truncado em silencio).
+static bool compiledSecretsReal() {
+#ifdef SECRETS_ARE_DUMMY
+  return false;
+#else
+  if (isPlaceholderValue(WIFI_SSID) ||
+      isPlaceholderValue(WIFI_PASSWORD) ||
+      isPlaceholderValue(MQTT_HOST) ||
+      isPlaceholderValue(MQTT_USERNAME) ||
+      isPlaceholderValue(MQTT_PASSWORD)) return false;
+  if (MQTT_PORT <= 0 || MQTT_PORT > 65535) return false;
+  if (strlen(WIFI_SSID) >= sizeof(credWifiSsid) ||
+      strlen(WIFI_PASSWORD) >= sizeof(credWifiPassword) ||
+      strlen(MQTT_HOST) >= sizeof(credMqttHost) ||
+      strlen(MQTT_USERNAME) >= sizeof(credMqttUsername) ||
+      strlen(MQTT_PASSWORD) >= sizeof(credMqttPassword) ||
+      strlen(MQTT_TOPIC_PREFIX) >= sizeof(credTopicPrefix)) {
+    Serial.println("[SEGREDOS] valor do secrets.h longo demais; nao migrado nem usado");
+    return false;
+  }
+  return true;
+#endif
+}
+
+static void useCompiledSecrets() {
+  snprintf(credWifiSsid, sizeof(credWifiSsid), "%s", WIFI_SSID);
+  snprintf(credWifiPassword, sizeof(credWifiPassword), "%s", WIFI_PASSWORD);
+  snprintf(credMqttHost, sizeof(credMqttHost), "%s", MQTT_HOST);
+  credMqttPort = (uint16_t)MQTT_PORT;
+  snprintf(credMqttUsername, sizeof(credMqttUsername), "%s", MQTT_USERNAME);
+  snprintf(credMqttPassword, sizeof(credMqttPassword), "%s", MQTT_PASSWORD);
+  if (MQTT_TOPIC_PREFIX[0] != '\0') {
+    snprintf(credTopicPrefix, sizeof(credTopicPrefix), "%s", MQTT_TOPIC_PREFIX);
+  }
+}
+
+// Le a NVS; so aceita conjunto completo com marcador de
+// provisionado (gravado por ultimo na migracao, para uma queda
+// de energia no meio nao deixar meio segredo valendo).
+static bool loadFromNvs() {
+  Preferences prefs;
+  if (!prefs.begin("clima", true)) return false;  // somente leitura
+  bool ok = prefs.getBool("provisioned", false);
+  char ssid[sizeof(credWifiSsid)] = "";
+  char wifiPass[sizeof(credWifiPassword)] = "";
+  char host[sizeof(credMqttHost)] = "";
+  char user[sizeof(credMqttUsername)] = "";
+  char mqttPass[sizeof(credMqttPassword)] = "";
+  char prefix[sizeof(credTopicPrefix)] = "";
+  uint16_t port = 0;
+  if (ok) {
+    ok = prefs.getString("wifi_ssid", ssid, sizeof(ssid)) > 0 &&
+         prefs.getString("wifi_pass", wifiPass, sizeof(wifiPass)) > 0 &&
+         prefs.getString("mqtt_host", host, sizeof(host)) > 0 &&
+         prefs.getString("mqtt_user", user, sizeof(user)) > 0 &&
+         prefs.getString("mqtt_pass", mqttPass, sizeof(mqttPass)) > 0;
+    port = prefs.getUShort("mqtt_port", 0);
+    prefs.getString("topic_prefix", prefix, sizeof(prefix));
+    ok = ok && port != 0 &&
+         !isPlaceholderValue(ssid) && !isPlaceholderValue(wifiPass) &&
+         !isPlaceholderValue(host) && !isPlaceholderValue(user) &&
+         !isPlaceholderValue(mqttPass);
+  }
+  prefs.end();
+  if (!ok) return false;
+  snprintf(credWifiSsid, sizeof(credWifiSsid), "%s", ssid);
+  snprintf(credWifiPassword, sizeof(credWifiPassword), "%s", wifiPass);
+  snprintf(credMqttHost, sizeof(credMqttHost), "%s", host);
+  credMqttPort = port;
+  snprintf(credMqttUsername, sizeof(credMqttUsername), "%s", user);
+  snprintf(credMqttPassword, sizeof(credMqttPassword), "%s", mqttPass);
+  if (prefix[0] != '\0') {
+    snprintf(credTopicPrefix, sizeof(credTopicPrefix), "%s", prefix);
+  }
+  return true;
+}
+
+// Grava o conjunto compilado na NVS, marcador por ultimo.
+// So chamado com segredo real confirmado e NVS vazia/invalida.
+static bool migrateCompiledToNvs() {
+  Preferences prefs;
+  if (!prefs.begin("clima", false)) return false;
+  bool ok = true;
+  ok = ok && prefs.putString("wifi_ssid", WIFI_SSID) > 0;
+  ok = ok && prefs.putString("wifi_pass", WIFI_PASSWORD) > 0;
+  ok = ok && prefs.putString("mqtt_host", MQTT_HOST) > 0;
+  ok = ok && prefs.putUShort("mqtt_port", (uint16_t)MQTT_PORT) > 0;
+  ok = ok && prefs.putString("mqtt_user", MQTT_USERNAME) > 0;
+  ok = ok && prefs.putString("mqtt_pass", MQTT_PASSWORD) > 0;
+  ok = ok && prefs.putString("topic_prefix", MQTT_TOPIC_PREFIX) > 0;
+  ok = ok && prefs.putBool("provisioned", true) > 0;
+  prefs.end();
+  return ok;
+}
+
+// Ordem de precedencia, sem excecao: NVS valida vence sempre
+// (binario generico nao apaga segredo bom); NVS vazia +
+// secrets.h real migra e usa; NVS vazia + dummy = sem
+// credenciais, estacao offline mas honesta no Serial/display.
+static void loadCredentials() {
+  if (loadFromNvs()) {
+    secretsSource = "nvs";
+    Serial.println("[SEGREDOS] credenciais da NVS (namespace clima)");
+    return;
+  }
+  if (compiledSecretsReal()) {
+    useCompiledSecrets();
+    secretsSource = "secrets_h";
+    if (migrateCompiledToNvs()) {
+      Serial.println("[SEGREDOS] secrets.h migrado para a NVS; proximas boots usam a NVS");
+    } else {
+      Serial.println("[SEGREDOS] FALHA ao gravar na NVS; usando secrets.h so nesta boot");
+    }
+    return;
+  }
+  secretsSource = "none";
+  Serial.println("[SEGREDOS] SEM credenciais: NVS vazia e build generico/dummy.");
+  Serial.println("[SEGREDOS] Grave via USB um build com secrets.h real para provisionar.");
+}
+
+// Reset fisico: segurar BOOT (GPIO0) por 10 s com a placa
+// ligada limpa so o namespace "clima" e reinicia. Acesso
+// fisico e a autorizacao; nao existe comando MQTT para isso.
+// Chamado no loop() (durante OTA o loop esta ocupado e o
+// reset nao dispara no meio de uma atualizacao).
+static void serviceBootButtonReset() {
+  static uint32_t lowSinceMs = 0;
+  static uint32_t lastLogMs = 0;
+  if (digitalRead(0) != LOW) {
+    lowSinceMs = 0;
+    return;
+  }
+  uint32_t now = millis();
+  if (lowSinceMs == 0) {
+    lowSinceMs = now;
+    lastLogMs = 0;
+  }
+  if (now - lastLogMs >= 1000) {
+    lastLogMs = now;
+    uint32_t heldMs = now - lowSinceMs;
+    Serial.printf("[SEGREDOS] BOOT segurado: solte para cancelar, %lu s para limpar a NVS\n",
+                  (unsigned long)((heldMs >= 10000 ? 0 : 10000 - heldMs) / 1000));
+  }
+  if (now - lowSinceMs < 10000) return;
+  Serial.println("[SEGREDOS] limpando credenciais da NVS e reiniciando");
+  Preferences prefs;
+  if (prefs.begin("clima", false)) {
+    prefs.clear();
+    prefs.end();
+  }
+  delay(500);
+  ESP.restart();
+}
+
 static bool validReading(const Reading &r) {
   return r.sensorOk && isfinite(r.temperatureC) &&
          isfinite(r.humidityPct) && isfinite(r.pressureHpa) &&
@@ -344,6 +678,9 @@ static bool beginSensor() {
 
 static void readSensor() {
   Reading r;
+  // LDR e independente do BME280: le sempre, mesmo com o
+  // sensor de clima falhando, para o estado nao perder a luz.
+  int lightRawNow = readLightRaw();
   if (xSemaphoreTake(readingMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
     r = latest;
     xSemaphoreGive(readingMutex);
@@ -354,7 +691,14 @@ static void readSensor() {
     uint8_t address = 0;
     if (!beginSensorLocked(&address)) {
       xSemaphoreGive(i2cMutex);
-      storeSensorPresence(false, 0);
+      if (xSemaphoreTake(readingMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        latest.sensorOk = false;
+        latest.lightRaw = lightRawNow;
+        latest.lightPct = lightPercent(lightRawNow);
+        latest.lightCalibrated = lightCalibratedNow();
+        latest.sequence++;
+        xSemaphoreGive(readingMutex);
+      }
       return;
     }
     r.i2cAddress = address;
@@ -365,6 +709,9 @@ static void readSensor() {
   r.pressureHpa = bme.readPressure() / 100.0f;
   r.altitudeM = bme.readAltitude(SEA_LEVEL_PRESSURE_HPA);
   xSemaphoreGive(i2cMutex);
+  r.lightRaw = lightRawNow;
+  r.lightPct = lightPercent(lightRawNow);
+  r.lightCalibrated = lightCalibratedNow();
   r.epoch = timeValid() ? time(nullptr) : 0;
   r.sensorOk = validReading(r);
   if (r.sensorOk) r.readAtMs = millis();
@@ -376,8 +723,9 @@ static void readSensor() {
   }
 
   if (r.sensorOk) {
-    Serial.printf("[BME280] %.2f C | %.1f %%UR | %.2f hPa | alt %.1f m\n",
-                  r.temperatureC, r.humidityPct, r.pressureHpa, r.altitudeM);
+    Serial.printf("[BME280] %.2f C | %.1f %%UR | %.2f hPa | alt %.1f m | luz %.1f%% (raw %d%s)\n",
+                  r.temperatureC, r.humidityPct, r.pressureHpa, r.altitudeM,
+                  r.lightPct, r.lightRaw, r.lightCalibrated ? "" : ", sem calibracao");
   } else {
     sensorErrors++;
     Serial.println("[BME280] leitura invalida");
@@ -402,12 +750,21 @@ static void serviceWifi() {
     return;
   }
   wifiWasConnected = false;
+  if (credWifiSsid[0] == '\0') {
+    // Sem credenciais (secrets_source=none): nao tenta conectar
+    // em rede vazia; avisa no Serial a cada 30 s e segue medindo.
+    if (millis() - lastAttemptMs >= 30000) {
+      lastAttemptMs = millis();
+      Serial.println("[WiFi] sem credenciais (secrets_source=none); aguardando provisionamento via USB");
+    }
+    return;
+  }
   if (!beginIssued || millis() - lastAttemptMs >= 10000) {
     lastAttemptMs = millis();
     beginIssued = true;
     WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    Serial.printf("[WiFi] tentativa de conexao em %s\n", WIFI_SSID);
+    WiFi.begin(credWifiSsid, credWifiPassword);
+    Serial.printf("[WiFi] tentativa de conexao em %s\n", credWifiSsid);
   }
 }
 
@@ -501,6 +858,15 @@ static void mqttCallback(char *topic, uint8_t *payload, unsigned int length) {
   } else if (strcmp(text, "display=off") == 0) {
     cmd.type = 3;
     cmd.value = 0;
+  } else if (strcmp(text, "light=cal_dark") == 0) {
+    cmd.type = 5;
+    cmd.value = 1;
+  } else if (strcmp(text, "light=cal_light") == 0) {
+    cmd.type = 5;
+    cmd.value = 2;
+  } else if (strcmp(text, "light=cal_reset") == 0) {
+    cmd.type = 5;
+    cmd.value = 0;
   } else if (strncmp(text, "interval=", 9) == 0) {
     char *end = nullptr;
     long value = strtol(text + 9, &end, 10);
@@ -566,9 +932,14 @@ static bool publishState() {
   if (otaState == 2 && otaErrorCopy[0] != '\0') {
     snprintf(otaJson, sizeof(otaJson), ",\"ota\":\"%s\",\"ota_error\":\"%s\"",
              otaStateText(), otaErrorCopy);
-  } else if (otaState == 1) {
+  } else if (otaState == 1 && otaProgress >= 0) {
     snprintf(otaJson, sizeof(otaJson), ",\"ota\":\"downloading\",\"ota_progress\":%d",
              otaProgress);
+  } else if (otaState == 1) {
+    // Sem Content-Length nao ha % honesto: publica KB baixados.
+    snprintf(otaJson, sizeof(otaJson),
+             ",\"ota\":\"downloading\",\"ota_downloaded_kb\":%d",
+             otaDownloadedKb);
   } else {
     snprintf(otaJson, sizeof(otaJson), ",\"ota\":\"%s\"", otaStateText());
   }
@@ -587,26 +958,35 @@ static bool publishState() {
   else if (!timeValid()) health = "time_unsynced";
   else if (readingAgeS > 60) health = "stale";
 
-  char json[1024];
+  char lightJson[128];
+  if (r.lightRaw >= 0) {
+    snprintf(lightJson, sizeof(lightJson),
+             ",\"light_raw\":%d,\"light_pct\":%.1f,\"light_calibrated\":%s",
+             r.lightRaw, r.lightPct, r.lightCalibrated ? "true" : "false");
+  } else {
+    snprintf(lightJson, sizeof(lightJson), ",\"light_calibrated\":false");
+  }
+
+  char json[1280];
   int jsonLen = 0;
   if (validReading(r)) {
     jsonLen = snprintf(json, sizeof(json),
       "{\"sensor\":\"BME280\",\"sensor_ok\":true,\"i2c_address\":\"0x%02X\","
       "\"temperature_c\":%.2f,\"humidity_pct\":%.1f,\"pressure_hpa\":%.2f,"
       "\"altitude_m\":%.1f,\"interval_s\":%lu,\"sequence\":%lu,"
-      "\"epoch\":%ld,\"rssi_dbm\":%d,\"uptime_s\":%lu,\"heap_free\":%u,\"chip_temp_c\":%.1f,\"reset_reason\":\"%s\",\"mqtt_reconnects\":%lu,\"wifi_reconnects\":%lu,\"sensor_errors\":%lu,\"wifi_channel\":%d,\"ip\":\"%s\",\"firmware\":\"%s\",\"time_valid\":%s,\"health\":\"%s\",\"reading_age_s\":%lu,\"display_on\":%s%s}",
+      "\"epoch\":%ld,\"rssi_dbm\":%d,\"uptime_s\":%lu,\"heap_free\":%u,\"chip_temp_c\":%.1f,\"reset_reason\":\"%s\",\"mqtt_reconnects\":%lu,\"wifi_reconnects\":%lu,\"sensor_errors\":%lu,\"wifi_channel\":%d,\"ip\":\"%s\",\"firmware\":\"%s\",\"time_valid\":%s,\"health\":\"%s\",\"reading_age_s\":%lu,\"display_on\":%s,\"secrets_source\":\"%s\"%s%s}",
       r.i2cAddress, r.temperatureC, r.humidityPct, r.pressureHpa,
       r.altitudeM, (unsigned long)publishIntervalS,
       (unsigned long)r.sequence, (long)r.epoch, WiFi.RSSI(),
-      (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), temperatureRead(), resetReasonText(), (unsigned long)mqttReconnects, (unsigned long)wifiReconnects, (unsigned long)sensorErrors, WiFi.channel(), WiFi.localIP().toString().c_str(), FIRMWARE_VERSION, timeValid() ? "true" : "false", health, (unsigned long)readingAgeS, displayOn ? "true" : "false", otaJson);
+      (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), temperatureRead(), resetReasonText(), (unsigned long)mqttReconnects, (unsigned long)wifiReconnects, (unsigned long)sensorErrors, WiFi.channel(), WiFi.localIP().toString().c_str(), FIRMWARE_VERSION, timeValid() ? "true" : "false", health, (unsigned long)readingAgeS, displayOn ? "true" : "false", secretsSource, lightJson, otaJson);
   } else {
     jsonLen = snprintf(json, sizeof(json),
       "{\"sensor\":\"BME280\",\"sensor_ok\":false,"
       "\"interval_s\":%lu,\"sequence\":%lu,\"epoch\":%ld,"
-      "\"rssi_dbm\":%d,\"uptime_s\":%lu,\"heap_free\":%u,\"chip_temp_c\":%.1f,\"reset_reason\":\"%s\",\"mqtt_reconnects\":%lu,\"wifi_reconnects\":%lu,\"sensor_errors\":%lu,\"wifi_channel\":%d,\"ip\":\"%s\",\"firmware\":\"%s\",\"time_valid\":%s,\"health\":\"degraded\",\"reading_age_s\":%lu,\"display_on\":%s%s}",
+      "\"rssi_dbm\":%d,\"uptime_s\":%lu,\"heap_free\":%u,\"chip_temp_c\":%.1f,\"reset_reason\":\"%s\",\"mqtt_reconnects\":%lu,\"wifi_reconnects\":%lu,\"sensor_errors\":%lu,\"wifi_channel\":%d,\"ip\":\"%s\",\"firmware\":\"%s\",\"time_valid\":%s,\"health\":\"degraded\",\"reading_age_s\":%lu,\"display_on\":%s,\"secrets_source\":\"%s\"%s%s}",
       (unsigned long)publishIntervalS, (unsigned long)r.sequence,
       (long)time(nullptr), WiFi.RSSI(),
-      (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), temperatureRead(), resetReasonText(), (unsigned long)mqttReconnects, (unsigned long)wifiReconnects, (unsigned long)sensorErrors, WiFi.channel(), WiFi.localIP().toString().c_str(), FIRMWARE_VERSION, timeValid() ? "true" : "false", (unsigned long)readingAgeS, displayOn ? "true" : "false", otaJson);
+      (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), temperatureRead(), resetReasonText(), (unsigned long)mqttReconnects, (unsigned long)wifiReconnects, (unsigned long)sensorErrors, WiFi.channel(), WiFi.localIP().toString().c_str(), FIRMWARE_VERSION, timeValid() ? "true" : "false", (unsigned long)readingAgeS, displayOn ? "true" : "false", secretsSource, lightJson, otaJson);
   }
 
   if (jsonLen <= 0 || jsonLen >= (int)sizeof(json)) {
@@ -624,9 +1004,9 @@ static bool connectMqtt() {
   if (WiFi.status() != WL_CONNECTED || !timeValid()) return false;
 
   Serial.printf("[MQTT] conectando em %s:%d como %s\n",
-                MQTT_HOST, MQTT_PORT, clientId);
+                credMqttHost, credMqttPort, clientId);
   bool ok = mqtt.connect(
-    clientId, MQTT_USERNAME, MQTT_PASSWORD,
+    clientId, credMqttUsername, credMqttPassword,
     availabilityTopic, 1, true, "offline", true
   );
   if (!ok) {
@@ -706,6 +1086,13 @@ static void mqttTask(void *parameter) {
         displayOn = (cmd.value != 0);
         forcePublish = true;
         Serial.printf("[CMD] display=%s\n", displayOn ? "on" : "off");
+      } else if (cmd.type == 5) {
+        bool ok = applyLightCalibration(cmd.value);
+        Serial.printf("[CMD] light cal value=%d %s\n", cmd.value,
+                      ok ? "aplicado" : "recusado");
+        // Forca leitura nova para o percentual publicado ja
+        // sair com a calibracao nova (loop le a cada 2 s).
+        forcePublish = true;
       } else if (cmd.type == 4) {
         // Transicao protegida por otaMutex: nada sobrescreve
         // URL/hash de um OTA pendente ou em download.
@@ -771,6 +1158,8 @@ static void mqttTask(void *parameter) {
 // quando algo mudou. Nunca bloqueia MQTT/Wi-Fi; o desenho passa
 // pelo mutex do I2C. Sem display, tenta de novo a cada 10 s e a
 // estacao segue funcionando normalmente.
+static uint32_t bootSplashUntilMs = 0;  // tela de boot com a versao
+
 static bool beginOledLocked() {
   const uint8_t addresses[] = {OLED_I2C_ADDRESS, 0x3D};
   for (uint8_t address : addresses) {
@@ -778,13 +1167,22 @@ static bool beginOledLocked() {
     if (Wire.endTransmission() != 0) continue;
     if (oled.begin(SSD1306_SWITCHCAPVCC, address)) {
       oledOk = true;
+      // Tela de inicializacao: nome e versao por alguns segundos
+      // a cada boot/reset (inclusive apos OTA), para identificar
+      // a versao que subiu. Depois volta a tela normal original.
       oled.clearDisplay();
       oled.setTextColor(SSD1306_WHITE);
       oled.setTextSize(1);
-      oled.setCursor(0, 0);
-      oled.println("CLIMA v" FIRMWARE_VERSION);
+      oled.setCursor(31, 4);  // "Painel Clima" centralizado
+      oled.println("Painel Clima");
+      oled.setTextSize(3);
+      oled.setCursor(10, 24);  // "vX.Y.Z" grande, centralizado
+      oled.println("v" FIRMWARE_VERSION);
+      oled.setTextSize(1);
+      oled.setCursor(37, 56);
       oled.println("iniciando...");
       oled.display();
+      bootSplashUntilMs = millis() + 4000;
       Serial.printf("[OLED] encontrado em I2C 0x%02X\n", address);
       return true;
     }
@@ -799,6 +1197,10 @@ static void drawOledLocked(const Reading &r, bool wifiOk, bool mqttOk) {
   oled.setTextSize(1);
   oled.setCursor(0, 0);
   oled.print("CLIMA");
+  if (r.lightRaw >= 0) {
+    oled.setCursor(36, 0);
+    oled.printf("L:%.0f%%", r.lightPct);
+  }
   oled.setCursor(74, 0);
   oled.printf("W:%s M:%s", wifiOk ? "OK" : "--", mqttOk ? "OK" : "--");
   oled.drawLine(0, 9, 127, 9, SSD1306_WHITE);
@@ -829,7 +1231,13 @@ static void drawOtaLocked(int progress) {
   oled.print("ATUALIZANDO FIRMWARE");
   oled.setTextSize(3);
   oled.setCursor(0, 32);
-  oled.printf("%d%%", progress);
+  if (progress >= 0) {
+    oled.printf("%d%%", progress);
+  } else {
+    // Total desconhecido (chunked): KB baixados, sem % inventado.
+    oled.setTextSize(2);
+    oled.printf("%d KB", otaDownloadedKb);
+  }
   oled.display();
 }
 
@@ -879,6 +1287,13 @@ static void displayTask(void *parameter) {
       continue;
     }
 
+    // Segura a tela de boot (nome + versao) por ~4 s; OTA tem
+    // prioridade e interrompe o splash se comecar nesse meio.
+    if (otaState != 1 && (int32_t)(millis() - bootSplashUntilMs) < 0) {
+      vTaskDelay(pdMS_TO_TICKS(200));
+      continue;
+    }
+
     Reading r;
     if (xSemaphoreTake(readingMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
       r = latest;
@@ -886,7 +1301,7 @@ static void displayTask(void *parameter) {
     }
     bool wifiOk = (WiFi.status() == WL_CONNECTED);
     int state = (wifiOk ? 2 : 0) | (mqttOnline ? 1 : 0);
-    if (otaState == 1) state = 1000 + otaProgress;  // redesenha a cada %
+    if (otaState == 1) state = 1000 + (otaProgress >= 0 ? otaProgress : otaDownloadedKb);  // redesenha a cada %/KB
     if (r.sequence != lastSequence || state != lastState) {
       lastSequence = r.sequence;
       lastState = state;
@@ -928,6 +1343,76 @@ static void otaFail(const char *error, bool updateBegun) {
   forcePublish = true;
   Serial.printf("[OTA] FALHOU: %s (segue na v%s)\n", error, FIRMWARE_VERSION);
 }
+
+// Destino do download OTA: recebe os bytes ja desembrulhados
+// pelo HTTPClient (writeToStream remove o enquadramento chunked
+// e trata resposta sem Content-Length; o stream cru NAO faz
+// isso e gravaria os cabecalhos de chunk na flash). Cada bloco
+// entra no SHA-256 e na particao inativa, com limite duro pelo
+// tamanho da particao e o prazo total de 5 min: estourar
+// qualquer um devolve escrita curta, o HTTPClient aborta e o
+// performOta descarta tudo com Update.abort().
+class OtaSink : public Stream {
+ public:
+  OtaSink(mbedtls_sha256_context *sha, size_t limit, int total,
+          uint32_t startMs)
+      : sha_(sha), limit_(limit), total_(total), startMs_(startMs) {}
+  size_t written = 0;
+  bool tooBig = false;
+  bool deadlineExceeded = false;
+  bool writeFailed = false;
+
+  size_t write(const uint8_t *buffer, size_t size) override {
+    if (millis() - startMs_ > OTA_DEADLINE_MS) {
+      deadlineExceeded = true;
+      return 0;
+    }
+    if (written + size > limit_) {
+      tooBig = true;
+      return 0;
+    }
+    uint32_t heapNow = ESP.getFreeHeap();
+    if (heapNow < otaHeapMin) otaHeapMin = heapNow;
+    mbedtls_sha256_update(sha_, buffer, size);
+    if (Update.write(const_cast<uint8_t *>(buffer), size) != size) {
+      Serial.print("[OTA] escrita falhou: ");
+      Serial.println(Update.errorString());
+      writeFailed = true;
+      return 0;
+    }
+    written += size;
+    otaDownloadedKb = (int)(written / 1024);
+    if (total_ > 0) {
+      int percent = (int)((int64_t)written * 100 / total_);
+      if (percent != otaProgress) {
+        otaProgress = percent;
+        if (percent % 5 == 0) {
+          forcePublish = true;  // tarefa MQTT publica o progresso
+          Serial.printf("[OTA] %d%% (%u/%d bytes)\n", percent,
+                        (unsigned)written, total_);
+        }
+      }
+    } else if (otaDownloadedKb != lastLoggedKb_ &&
+               otaDownloadedKb % 64 == 0) {
+      lastLoggedKb_ = otaDownloadedKb;
+      forcePublish = true;
+      Serial.printf("[OTA] %d KB baixados (sem content-length)\n",
+                    otaDownloadedKb);
+    }
+    return size;
+  }
+  size_t write(uint8_t b) override { return write(&b, 1); }
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+
+ private:
+  mbedtls_sha256_context *sha_;
+  size_t limit_;
+  int total_;
+  uint32_t startMs_;
+  int lastLoggedKb_ = -1;
+};
 
 // url/sha256 sao copias locais feitas pelo loop() sob otaMutex:
 // nenhum comando novo altera o que esta em download.
@@ -979,12 +1464,12 @@ static void performOta(const char *url, const char *sha256) {
     otaFail("prazo ota excedido (5 min)", false);
     return;
   }
+  // total <= 0: servidor nao mandou Content-Length (chunked ou
+  // conexao ate fechar). Aceito desde a v1.4.1: o limite passa a
+  // ser o tamanho da particao OTA, o prazo de 5 min continua e
+  // o SHA-256 continua decidindo antes de finalizar.
   int total = http.getSize();
-  if (total <= 0) {
-    http.end();
-    otaFail("sem content-length", false);
-    return;
-  }
+  size_t limit = 0;
 #ifdef HAVE_ESP_OTA_OPS
   const esp_partition_t *next = esp_ota_get_next_update_partition(nullptr);
   if (!next) {
@@ -992,14 +1477,28 @@ static void performOta(const char *url, const char *sha256) {
     otaFail("sem particao ota", false);
     return;
   }
-  if ((size_t)total > next->size) {
+  limit = next->size;
+  if (total > 0 && (size_t)total > limit) {
     Serial.printf("[OTA] .bin de %d bytes maior que a particao %s (%lu bytes)\n",
-                  total, next->label, (unsigned long)next->size);
+                  total, next->label, (unsigned long)limit);
     http.end();
     otaFail("bin maior que a particao", false);
     return;
   }
+#else
+  if (total <= 0) {
+    http.end();
+    otaFail("sem content-length", false);
+    return;
+  }
+  limit = (size_t)total;
 #endif
+  if (total <= 0) {
+    otaProgress = -1;  // sem % honesto: progresso em KB
+    Serial.printf("[OTA] sem content-length; limite = particao (%lu bytes)\n",
+                  (unsigned long)limit);
+  }
+  otaDownloadedKb = 0;
   // Duas sessoes TLS simultaneas (MQTT + download) comem heap
   // interno; abaixo do limiar, aborta limpo antes de gravar.
   uint32_t freeHeap = ESP.getFreeHeap();
@@ -1011,7 +1510,7 @@ static void performOta(const char *url, const char *sha256) {
     otaFail("heap insuficiente", false);
     return;
   }
-  if (!Update.begin((size_t)total)) {
+  if (!Update.begin(total > 0 ? (size_t)total : UPDATE_SIZE_UNKNOWN)) {
     Serial.print("[OTA] Update.begin falhou: ");
     Serial.println(Update.errorString());
     http.end();
@@ -1023,53 +1522,8 @@ static void performOta(const char *url, const char *sha256) {
   mbedtls_sha256_init(&sha);
   mbedtls_sha256_starts(&sha, 0);  // 0 = SHA-256
 
-  static uint8_t buffer[4096];
-  WiFiClient *stream = http.getStreamPtr();
-  int written = 0;
-  int lastLoggedPercent = -1;
-  uint32_t lastDataMs = millis();
-  bool writeFailed = false;
-
-  bool deadlineExceeded = false;
-  while (written < total) {
-    if (millis() - otaStartMs > OTA_DEADLINE_MS) {
-      deadlineExceeded = true;
-      break;
-    }
-    uint32_t heapNow = ESP.getFreeHeap();
-    if (heapNow < otaHeapMin) otaHeapMin = heapNow;
-    size_t available = stream->available();
-    if (available == 0) {
-      if (!http.connected() || millis() - lastDataMs > 15000) break;
-      vTaskDelay(pdMS_TO_TICKS(10));  // cede a CPU, alimenta o watchdog
-      continue;
-    }
-    size_t toRead = available > sizeof(buffer) ? sizeof(buffer) : available;
-    if (toRead > (size_t)(total - written)) toRead = (size_t)(total - written);
-    int got = stream->readBytes(buffer, toRead);
-    if (got <= 0) {
-      if (millis() - lastDataMs > 15000) break;
-      vTaskDelay(pdMS_TO_TICKS(10));
-      continue;
-    }
-    lastDataMs = millis();
-    mbedtls_sha256_update(&sha, buffer, (size_t)got);
-    if (Update.write(buffer, (size_t)got) != (size_t)got) {
-      Serial.print("[OTA] escrita falhou: ");
-      Serial.println(Update.errorString());
-      writeFailed = true;
-      break;
-    }
-    written += got;
-    int percent = (int)((int64_t)written * 100 / total);
-    otaProgress = percent;
-    if (percent != lastLoggedPercent && percent % 5 == 0) {
-      lastLoggedPercent = percent;
-      forcePublish = true;  // tarefa MQTT publica o progresso
-      Serial.printf("[OTA] %d%% (%d/%d bytes)\n", percent, written, total);
-    }
-    vTaskDelay(pdMS_TO_TICKS(1));
-  }
+  OtaSink sink(&sha, limit, total, otaStartMs);
+  int streamed = http.writeToStream(&sink);
   http.end();
 
   uint8_t digest[32];
@@ -1078,16 +1532,24 @@ static void performOta(const char *url, const char *sha256) {
 
   Serial.printf("[OTA] heap minimo no download: %lu bytes\n",
                 (unsigned long)otaHeapMin);
-  if (deadlineExceeded) {
+  if (sink.deadlineExceeded) {
     otaFail("prazo ota excedido (5 min)", true);
     return;
   }
-  if (writeFailed) {
+  if (sink.tooBig) {
+    Serial.printf("[OTA] download passou do limite da particao (%lu bytes)\n",
+                  (unsigned long)limit);
+    otaFail("bin maior que a particao", true);
+    return;
+  }
+  if (sink.writeFailed) {
     otaFail("escrita na flash falhou", true);
     return;
   }
-  if (written != total) {
-    Serial.printf("[OTA] download incompleto: %d de %d bytes\n", written, total);
+  if (streamed < 0 || (size_t)streamed != sink.written ||
+      sink.written == 0 || (total > 0 && sink.written != (size_t)total)) {
+    Serial.printf("[OTA] download incompleto: %u bytes (retorno %d, esperado %d)\n",
+                  (unsigned)sink.written, streamed, total);
     otaFail("download incompleto", true);
     return;
   }
@@ -1140,10 +1602,17 @@ void setup() {
     ESP.restart();
   }
 
-  snprintf(cmdTopic, sizeof(cmdTopic), "%s/cmd", MQTT_TOPIC_PREFIX);
-  snprintf(stateTopic, sizeof(stateTopic), "%s/state", MQTT_TOPIC_PREFIX);
+  pinMode(0, INPUT_PULLUP);  // BOOT: segurar 10 s limpa a NVS
+  pinMode(LDR_ADC_PIN, INPUT);
+  analogReadResolution(12);
+  analogSetPinAttenuation(LDR_ADC_PIN, ADC_11db);  // faixa ~0..3,1 V
+  loadLightCalibration();
+  loadCredentials();
+
+  snprintf(cmdTopic, sizeof(cmdTopic), "%s/cmd", credTopicPrefix);
+  snprintf(stateTopic, sizeof(stateTopic), "%s/state", credTopicPrefix);
   snprintf(availabilityTopic, sizeof(availabilityTopic),
-           "%s/availability", MQTT_TOPIC_PREFIX);
+           "%s/availability", credTopicPrefix);
 
   uint64_t mac = ESP.getEfuseMac();
   snprintf(clientId, sizeof(clientId), "esp32-clima-%04X%08X",
@@ -1160,11 +1629,11 @@ void setup() {
   }
 
   tlsClient.setCACert(MQTT_ROOT_CA);
-  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  mqtt.setServer(credMqttHost, credMqttPort);  // guarda o ponteiro: buffer estatico
   mqtt.setCallback(mqttCallback);
   mqtt.setKeepAlive(30);
   mqtt.setSocketTimeout(10);
-  mqtt.setBufferSize(1024);
+  mqtt.setBufferSize(1280);
 
   BaseType_t ledOk = xTaskCreatePinnedToCore(ledTask, "ledTask", 2048, nullptr, 1, nullptr, 1);
   BaseType_t mqttOk = xTaskCreatePinnedToCore(mqttTask, "mqttTask", 12288, nullptr, 2, nullptr, 0);
@@ -1193,6 +1662,7 @@ void loop() {
   if (startOta) {
     performOta(url, sha256);  // bloqueia o loop, nao a tarefa MQTT
   }
+  serviceBootButtonReset();
   readSensor();
   vTaskDelay(pdMS_TO_TICKS(2000));
 }

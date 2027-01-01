@@ -1,45 +1,41 @@
-# Painel do Clima ESP32
+# Painel do Clima ESP32 — código do Espaço (v1.5.0)
 
-Painel web (React + TypeScript no cliente, ações TypeScript no servidor,
-SQLite via Drizzle) que acompanha uma estação meteorológica caseira:
-uma placa ESP32-S3 com sensor BME280 (temperatura, umidade, pressão) e
-display OLED SSD1306, publicando via MQTT com TLS num broker hospedado
-(MQTTY, `broker.mqtty.com`).
+Código-fonte do painel web (Espaço no Muse) que acompanha a
+estação ESP32-S3 + BME280 + LDR descrita no `../README.md`.
 
-## Como funciona
+## O que faz
 
-- A placa publica JSON retido em `esp32-clima/state` a cada 10 s e
-  `online`/`offline` retido em `esp32-clima/availability` (Last Will).
-- O backend do painel assina esses tópicos com uma credencial MQTT que o
-  dono cola uma vez na tela; ela fica salva só no banco do servidor
-  (tabela `live_config`), nunca é devolvida ao navegador e **não está
-  neste pacote** — o banco de dados não foi incluído.
-- Histórico em duas camadas, gravado em segundo plano 1x/min:
-  amostras minuto a minuto por 30 dias e agregados horários
-  (média/mínima/máxima) por 3 anos. Buraco (placa offline) é buraco:
-  nada é interpolado.
-- Gráfico com janelas de 1h/12h/24h/7 dias, resoluções de
-  1/5/15 min e 1 hora, arrastar para navegar no passado, cursor com o
-  instante e mínima/média/máxima do dia, extremos do período,
-  tendência da pressão em 3 h e exportação CSV da janela.
-- Único comando enviado à placa: `display=on`/`display=off` em
-  `esp32-clima/cmd` (nunca retido), com confirmação pelo estado
-  republicado (`display_on` no JSON). Botão no painel e ação declarada
-  para o agente comandar por voz.
-- Exibição sempre com uma casa decimal (precisão real do BME280:
-  ±0,5 °C, ±3 %UR, ±1,0 hPa); o banco guarda o valor bruto.
+- Lê `esp32-clima/state` e `esp32-clima/availability` no MQTTY
+  (https://mqtty.com) pelo servidor do painel; a credencial fica
+  só no servidor, nunca em código nem exibida.
+- Mostra temperatura, umidade, pressão e iluminação atuais
+  (uma casa decimal; iluminação com selo "sem calibração"
+  enquanto `light_calibrated` for falso).
+- Histórico gravado em segundo plano: 1 amostra/minuto por
+  30 dias e agregados por hora por 3 anos. Gráfico de linha
+  limpa, janelas 1 h/12 h/24 h/7 dias, resoluções
+  1/5/15 min e 1 h, arrastar para navegar, cursor com
+  mínima/média/máxima do dia, extremos com horário, tendência
+  da pressão, série de iluminação 0–100% e exportação CSV.
+  Buraco no histórico é placa offline — sem interpolação.
+- Comanda a estação (só dono/agente, sem retained, confirmação
+  pelo estado republicado): display ligado/desligado, calibração
+  do LDR (escuro/claro/apagar) e atualização OTA
+  (`updateFirmware` com URL HTTPS + SHA-256 + versão esperada,
+  allowlist de hosts).
+- Saúde da placa recolhível: firmware, `health`, estado do OTA,
+  fonte dos segredos, heap, RSSI, reconexões e erros.
 
-## Arquivos
+## Estrutura
 
-- `client/src/App.tsx` — toda a interface (gráfico SVG próprio).
-- `client/src/api.ts`, `main.tsx`, `theme.css` — cliente e tema.
-- `server/src/actions.ts` — ações do painel: leitura ao vivo com
-  leitor único (lease + pacing + backoff), histórico, comando do display.
-- `server/src/privileged.ts` — cliente MQTT mínimo feito à mão
-  (CONNECT/SUBSCRIBE/PUBLISH sobre TLS direto) usado pelo backend.
-- `server/src/schema.ts` + `drizzle/*.sql` — tabelas e migrações.
-- `package.json` — dependências. Atenção: `@hatch/space-sdk` é o SDK
-  interno da plataforma onde o painel roda (caminho local substituído
-  por placeholder) e `lucide-react` estava num caminho local, trocado
-  por `*`. Sem esse SDK o projeto não compila fora da plataforma;
-  este código roda como Espaço no Muse.
+```text
+client/src/    interface React (App.tsx, api.ts, theme.css)
+server/src/    ações do servidor (actions.ts, privileged.ts, schema.ts)
+drizzle/       migrações do banco do painel (histórico, iluminação)
+space.json     metadados do Espaço
+```
+
+O banco (`app.db`) e a credencial salva **não** vão para o
+repositório. Para reproduzir, crie o Espaço no Muse com este
+código e configure a credencial do MQTTY na configuração viva
+do painel, pelo caminho seguro — nunca pela conversa.

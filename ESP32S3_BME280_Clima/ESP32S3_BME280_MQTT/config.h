@@ -21,3 +21,12 @@
 // local se quiser altitude mais fiel. Temperatura, umidade e
 // pressao absoluta nao dependem deste valor.
 #define SEA_LEVEL_PRESSURE_HPA 1013.25f
+
+// LDR de iluminacao ambiente (v1.5.0): divisor de tensao
+// 3V3 -> LDR -> GPIO4 (ADC1) -> resistor de 10k -> GND.
+// Mais luz = resistencia do LDR menor = tensao maior no pino.
+// GPIO4 e ADC1 (convive com Wi-Fi; ADC2 nao), nao e strapping,
+// USB (19/20), I2C (8/9) nem PSRAM octal (35/36/37).
+// GPIO5, GPIO6 e GPIO7 (tambem ADC1) servem como alternativa;
+// GPIO13 e ADC2 e conflita com o Wi-Fi: nao usar.
+#define LDR_ADC_PIN 4

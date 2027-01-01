@@ -7,10 +7,10 @@ import {
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
 
-// Singleton (id = 1): the esp32-clima MQTTY credential o dono pastes into
+// Singleton (id = 1): the esp32-clima MQTTY credential Paulo pastes into
 // the panel. The Space backend (privileged handler) uses it to subscribe
-// to esp32-clima/state and esp32-clima/availability and, since o dono
-// asked for display control in the panel, to publish the
+// to esp32-clima/state and esp32-clima/availability and, since Paulo
+// asked for display control in the panel (2026-12-30), to publish the
 // single display=on/off command to esp32-clima/cmd. The password is
 // never sent to the browser and never shown.
 export const liveConfig = sqliteTable("live_config", {
@@ -37,7 +37,7 @@ export const sensorState = sqliteTable("sensor_state", {
     .$defaultFn(() => new Date()),
 });
 
-// History buffer: one sampled reading per
+// History buffer (Paulo's design, 2026-12-30): one sampled reading per
 // clock minute, kept for a rolling 30 days (~43,200 rows max), pruned on
 // every sample. `sampleMinute` is floor(received_at / 60000) with a
 // unique index, so the panel, the status reader and the every-minute
@@ -56,6 +56,12 @@ export const readings = sqliteTable(
     temperatureC: real("temperature_c").notNull(),
     humidityPct: real("humidity_pct").notNull(),
     pressureHpa: real("pressure_hpa").notNull(),
+    // Ambient light from the LDR (firmware v1.5.0+): light_pct 0-100,
+    // calibrated on the board (NVS) or raw ADC fraction while
+    // light_calibrated is false. Nullable: samples recorded before
+    // v1.5.0 (and any minute the board did not publish it) stay an
+    // honest gap in the light series, never backfilled.
+    lightPct: real("light_pct"),
     sampleMinute: integer("sample_minute"),
     receivedAt: integer("received_at", { mode: "timestamp_ms" })
       .notNull()
@@ -67,7 +73,7 @@ export const readings = sqliteTable(
   ],
 );
 
-// Second history layer: hourly aggregates — average
+// Second history layer (Paulo, 2026-12-30): hourly aggregates — average
 // (kept as sum + sample count so it stays exact as minutes land), min
 // and max of temperature, humidity and pressure — retained for a
 // rolling 3 years (~26,300 rows max), pruned with the minute buffer.
@@ -85,6 +91,14 @@ export const hourlyAggregates = sqliteTable("hourly_aggregates", {
   pressureSum: real("pressure_sum").notNull(),
   pressureMin: real("pressure_min").notNull(),
   pressureMax: real("pressure_max").notNull(),
+  // Light layer (firmware v1.5.0+): its own sample count, because
+  // hours recorded before the LDR existed have temperature/humidity/
+  // pressure but no light — sum/min/max stay null there (honest gap)
+  // and the weighted average divides by light_samples, not samples.
+  lightSamples: integer("light_samples").notNull().default(0),
+  lightSum: real("light_sum"),
+  lightMin: real("light_min"),
+  lightMax: real("light_max"),
 });
 
 // Singleton (id = 1): outcome of the backend's last attempt to read the

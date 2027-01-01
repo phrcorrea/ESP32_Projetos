@@ -38,6 +38,7 @@
   --temp: #d97706;
   --hum: #0284c7;
   --press: #059669;
+  --light: #a16207;
   --ok: #059669;
   --danger: #dc2626;
   --radius: 16px;
@@ -61,6 +62,7 @@
     --temp: #f5a524;
     --hum: #38bdf8;
     --press: #34d399;
+    --light: #facc15;
     --ok: #34d399;
     --danger: #f87171;
   }

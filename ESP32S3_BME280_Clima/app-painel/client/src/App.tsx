@@ -1,28 +1,39 @@
 // Painel do Clima ESP32 — acompanhamento das leituras do BME280.
 //
 // O backend assina esp32-clima/state + availability no MQTTY com a
-// credencial que o dono cola aqui (fica só no servidor) e, a pedido
-// dele, também comanda o display OLED da estação
+// credencial que o Paulo cola aqui (fica só no servidor) e, a pedido
+// dele em 2026-12-30, também comanda o display OLED da estação
 // (display=on/off, confirmado pelo display_on do estado) — o mesmo
-// controle que ele pede por voz à Amora, aqui em botões.
+// controle que ele pede por voz à Amora, aqui em botões. Com a
+// v1.5.0 que entrou via OTA (2027-01-01), a placa publica também a
+// iluminação ambiente do LDR (light_pct/light_calibrated): cartão
+// discreto com o percentual e o selo "sem calibração" enquanto a
+// calibração de dois pontos não é válida, botões de calibrar
+// escuro/claro (e apagar) pelo mesmo caminho do display, e a série
+// de iluminação no histórico/gráfico/CSV com eixo fixo 0–100%.
 // Esta tela pede uma nova leitura no ritmo que o servidor devolve
 // (next_retry_ms) e mostra honestamente quando ainda não há leitura,
 // quando a placa está offline ou quando o sensor não respondeu.
-// Histórico, duas camadas: 1 leitura amostrada por minuto
+// Histórico (2026-12-30), duas camadas: 1 leitura amostrada por minuto
 // por 30 dias + agregados por hora por 3 anos, gravado em segundo plano
-// mesmo com a tela fechada. O seletor mostra 1h/12h/24h/7 dias e a janela navega no tempo: arrastar o gráfico (os dados
+// mesmo com a tela fechada. O seletor mostra 1h/12h/24h/7 dias (o
+// Paulo pediu 12h em 2026-12-30; 30 dias/1 ano/3 anos saíram da
+// interface a pedido dele; a retenção
+// continua) e a janela navega no tempo: arrastar o gráfico (os dados
 // e as escalas acompanham o arrasto e param onde soltar), botões de
 // voltar/avançar uma janela, teclas ←/→ e botão Agora. Resolução
-// escolhível, e os buracos ficam visíveis. A resolução agrega de
+// escolhível (1 min, 5 min, 15 min, 1 hora — Paulo,
+// 2026-12-30), e os buracos ficam visíveis. A resolução agrega de
 // verdade e a escala Y acompanha a linha agregada, então trocar a
 // resolução muda o desenho e amplia a variação. A linha fica limpa,
-// sem faixa sombreada. Eixos com escala e
+// sem faixa sombreada (o Paulo não gostou da "nuvem" de
+// mínima–máxima e pediu para tirar em 2026-12-30). Eixos com escala e
 // unidade (X de tempo do período, Y da grandeza), marcadores de
 // mínima/máxima do período com horário e cursor/toque em qualquer
 // período: o quadro abaixo do gráfico mostra sempre a data/hora do
 // instante apontado, os valores nele e mínima/média/máxima do dia
 // apontado (ou do dia da última leitura, sem cursor) — sem rótulo de
-// média da resolução, que o dono pediu para tirar.
+// média da resolução, que o Paulo pediu para tirar.
 
 import {
   useEffect,
@@ -48,6 +59,8 @@ import {
   Minus,
   Monitor,
   MonitorOff,
+  Moon,
+  Sun,
   Mountain,
   RefreshCw,
   Thermometer,
@@ -64,14 +77,16 @@ const FIELDS = actionFields<typeof Actions>();
 type Status = ApiResponse<typeof api, "getClimateStatus">;
 type HistoryPoint = Status["history"][number];
 type HistoryData = ApiResponse<typeof api, "getHistory">;
-// Só 1h/12h/24h/7 dias na interface: para ver o
+// Só 1h/12h/24h/7 dias na interface (Paulo, 2026-12-30): para ver o
 // passado, arrasta-se a janela para trás em vez de alargar a escala.
 // A retenção não muda (30 dias minuto a minuto, 3 anos por hora) e a
 // ação getHistory continua aceitando os períodos longos.
 type Period = "1h" | "12h" | "24h" | "7d";
 
 // Janelas e resoluções do gráfico. A resolução é a mesma em qualquer
-// janela e trocar de janela
+// janela (1 min, 5 min, 15 min, 1 hora — Paulo, 2026-12-30; a de
+// 1 dia ele pediu para eliminar logo depois, e a de 10 min virou
+// 15 min) e trocar de janela
 // não mexe nela. Janela recente vem da camada de
 // 1 leitura por minuto; janela arrastada para além de 30 dias atrás
 // vem dos agregados por hora (o servidor avisa em `source`).
@@ -156,6 +171,49 @@ function resetReasonLabel(reason: string): string {
   return labels[key] ?? reason;
 }
 
+// Campos do OTA e da saúde honesta (firmware v1.3.2+/v1.4.0), em
+// português simples na Saúde da placa; valor desconhecido não aparece
+// (o servidor já entrega null), sem inventar tradução.
+function otaLabel(
+  ota: "idle" | "downloading" | "error",
+  progress: number | null,
+): string {
+  if (ota === "downloading") {
+    return progress !== null ? `baixando… ${progress}%` : "baixando…";
+  }
+  if (ota === "error") return "erro na última tentativa";
+  return "em espera";
+}
+
+function healthLabel(
+  health: "healthy" | "ota" | "stale" | "time_unsynced" | "degraded",
+): string {
+  const labels = {
+    healthy: "saudável",
+    ota: "atualizando o firmware",
+    stale: "leitura velha",
+    time_unsynced: "relógio sem sincronizar",
+    degraded: "degradada (sensor)",
+  } as const;
+  return labels[health];
+}
+
+function secretsSourceLabel(
+  source: "nvs" | "secrets_h" | "none",
+): string {
+  const labels = {
+    nvs: "guardadas na placa (NVS)",
+    secrets_h: "compiladas no firmware",
+    none: "sem credenciais",
+  } as const;
+  return labels[source];
+}
+
+function readingAgeLabel(ageS: number): string {
+  if (ageS < 90) return `${ageS} s`;
+  return `${Math.round(ageS / 60)} min`;
+}
+
 function uptimeLabel(uptimeS: number | null): string | null {
   if (uptimeS === null) return null;
   const d = Math.floor(uptimeS / 86400);
@@ -204,7 +262,7 @@ function hourDelta(
   return pick(last) - pick(ref);
 }
 
-type Metric = "temperatureC" | "humidityPct" | "pressureHpa";
+type Metric = "temperatureC" | "humidityPct" | "pressureHpa" | "lightPct";
 
 const METRICS: Record<
   Metric,
@@ -213,11 +271,12 @@ const METRICS: Record<
   temperatureC: { label: "Temperatura", unit: "°C", digits: 1, color: "var(--temp)" },
   humidityPct: { label: "Umidade", unit: "%", digits: 1, color: "var(--hum)" },
   pressureHpa: { label: "Pressão", unit: "hPa", digits: 1, color: "var(--press)" },
+  lightPct: { label: "Iluminação", unit: "%", digits: 1, color: "var(--light)" },
 };
 
 type DailyExtreme = HistoryData["daily"][number];
 
-// Dia do calendário do dono (America/Sao_Paulo) para um instante,
+// Dia do calendário do Paulo (America/Sao_Paulo) para um instante,
 // no mesmo formato YYYY-MM-DD que o servidor usa nos extremos diários.
 const saoPauloDateFormat = new Intl.DateTimeFormat("en-CA", {
   timeZone: "America/Sao_Paulo",
@@ -238,7 +297,7 @@ function dailyDateLabel(dateKey: string): string {
   return label.charAt(0).toUpperCase() + label.slice(1);
 }
 
-// Eixos e cursor no fuso do dono (America/Sao_Paulo), independente do
+// Eixos e cursor no fuso do Paulo (America/Sao_Paulo), independente do
 // fuso do aparelho que abrir o painel.
 const SP_TZ = "America/Sao_Paulo";
 const spPartsFormat = new Intl.DateTimeFormat("en-US", {
@@ -260,7 +319,7 @@ function spParts(ms: number): { y: number; m: number; d: number } {
   return { y: parts.year ?? 1970, m: parts.month ?? 1, d: parts.day ?? 1 };
 }
 
-// Instante UTC da meia-noite de São dono na data dada.
+// Instante UTC da meia-noite de São Paulo na data dada.
 function spMidnightMs(y: number, m: number, d: number): number {
   const guess = Date.UTC(y, m - 1, d);
   const offsetAt = (ms: number): number => {
@@ -284,7 +343,7 @@ function spMidnightMs(y: number, m: number, d: number): number {
 
 // Rótulos do eixo X conforme a janela: hora em 1h/12h/24h, dia em
 // 7 dias
-// — sempre alinhados ao relógio de São dono (meia-noite), não a
+// — sempre alinhados ao relógio de São Paulo (meia-noite), não a
 // frações arbitrárias, também numa janela arrastada para o passado.
 function xTicks(
   period: Period,
@@ -314,7 +373,7 @@ function xTicks(
     }
   } else if (period === "12h" || period === "24h") {
     // 12h: marca de 3 em 3 horas; 24h: de 6 em 6 — alinhadas à
-    // meia-noite de São dono nos dois casos.
+    // meia-noite de São Paulo nos dois casos.
     const stepH = period === "12h" ? 3 : 6;
     const { y, m, d } = spParts(startMs);
     const midnight = spMidnightMs(y, m, d);
@@ -334,7 +393,7 @@ function xTicks(
 }
 
 // Intervalo da janela exibida, dito com todas as letras acima do
-// gráfico (horário de São dono): mesmo dia vira "30/12/2026 ·
+// gráfico (horário de São Paulo): mesmo dia vira "30/12/2026 ·
 // 07:22 – 08:22"; dias diferentes mostram data e hora dos dois lados.
 function windowLabel(startMs: number, endMs: number): string {
   const dateOf = (ms: number) =>
@@ -365,7 +424,7 @@ function niceScale(
 ): { domainLo: number; domainHi: number; ticks: number[]; decimals: number } {
   let span = hi - lo;
   if (span <= 0) {
-    const pad = metric === "humidityPct" ? 5 : 0.5;
+    const pad = metric === "humidityPct" || metric === "lightPct" ? 5 : 0.5;
     lo -= pad;
     hi += pad;
     span = hi - lo;
@@ -373,7 +432,7 @@ function niceScale(
   const rawStep = span / 4;
   const mag = 10 ** Math.floor(Math.log10(rawStep));
   const norm = rawStep / mag;
-  // Uma casa decimal em todo o sistema:
+  // Uma casa decimal em todo o sistema (decisão do Paulo, 2026-12-30):
   // o passo do eixo nunca é menor que 0,1, senão marcas vizinhas
   // arredondariam para o mesmo rótulo. O valor bruto continua guardado
   // sem arredondar no histórico — só a exibição tem uma casa.
@@ -396,7 +455,7 @@ function niceScale(
   let domainLo = Math.floor(lo / step) * step;
   let domainHi = Math.ceil(hi / step) * step;
   if (domainHi <= domainLo) domainHi = domainLo + step;
-  if (metric === "humidityPct") {
+  if (metric === "humidityPct" || metric === "lightPct") {
     domainLo = Math.max(0, domainLo);
     domainHi = Math.min(100, domainHi);
     if (domainHi <= domainLo) domainHi = Math.min(100, domainLo + step);
@@ -426,7 +485,7 @@ function instantLabel(ms: number, bucketMinutes: number): string {
 }
 
 // Mínima/média/máxima do dia (fuso America/Sao_Paulo, dos agregados
-// por hora): a única média do quadro abaixo do gráfico, como o dono
+// por hora): a única média do quadro abaixo do gráfico, como o Paulo
 // pediu. Dia sem leitura gravada diz isso, sem inventar número.
 function DailyStats({
   day,
@@ -448,7 +507,7 @@ function DailyStats({
       </p>
       {day ? (
         <>
-          <div className="mt-2 grid grid-cols-3 gap-2">
+          <div className="mt-2 grid grid-cols-2 gap-2 min-[480px]:grid-cols-4">
             {(Object.keys(METRICS) as Metric[]).map((key) => {
               const m = METRICS[key];
               const stats = day[key];
@@ -495,7 +554,7 @@ function DailyStats({
   );
 }
 
-// Gráfico do histórico com eixos de verdade:
+// Gráfico do histórico com eixos de verdade (Paulo, 2026-12-30):
 // eixo X de tempo da janela inteira, eixo Y com escala numérica e a
 // unidade da grandeza, linha limpa sem faixa sombreada, marcadores da
 // mínima e da máxima da janela com horário, e cursor/toque em
@@ -542,6 +601,7 @@ function TrendChart({
         temperatureC: p.temperatureC,
         humidityPct: p.humidityPct,
         pressureHpa: p.pressureHpa,
+        lightPct: p.lightPct,
       })),
     [data.points],
   );
@@ -591,18 +651,34 @@ function TrendChart({
   // Escala Y só da linha agregada na resolução escolhida, e só do
   // trecho visível na janela efetiva: resolução mais grossa suaviza
   // e estreita a faixa, e arrastar para um trecho mais calmo ou mais
-  // agitado amplia/encolhe a escala na hora (era a queixa do dono —
+  // agitado amplia/encolhe a escala na hora (era a queixa do Paulo —
   // a resolução não ampliava o gráfico; agora o arrasto também
   // ajusta). Os extremos brutos da janela continuam ditos em texto
   // abaixo. Sem ponto visível (buraco, ou busca do arrasto ainda a
   // caminho), a escala fica na última conhecida em vez de inventar.
   const lastScaleRef = useRef<ReturnType<typeof niceScale> | null>(null);
   const scale = useMemo(() => {
+    // Iluminação tem eixo fixo 0–100%: a escala não amplia nem
+    // encolhe com o trecho, para o percentual ser comparável de
+    // relance entre janelas e resoluções.
+    if (metric === "lightPct") {
+      return {
+        domainLo: 0,
+        domainHi: 100,
+        ticks: [0, 20, 40, 60, 80, 100],
+        decimals: 1,
+      };
+    }
     const visible = points
       .filter((p) => p.t >= effectiveStartMs && p.t <= effectiveEndMs)
-      .map((p) => p[metric]);
+      .map((p) => p[metric])
+      .filter((v): v is number => v !== null);
     const values =
-      visible.length > 0 ? visible : points.map((p) => p[metric]);
+      visible.length > 0
+        ? visible
+        : points
+            .map((p) => p[metric])
+            .filter((v): v is number => v !== null);
     if (values.length === 0) {
       return (
         lastScaleRef.current ??
@@ -656,16 +732,25 @@ function TrendChart({
       current = [];
     };
     for (const point of drawPoints) {
+      // Sem valor nesta grandeza (iluminação antes da v1.5.0): a
+      // linha quebra aqui — buraco honesto, sem interpolar.
+      if (point.v === null) {
+        flush();
+        continue;
+      }
       const prev = current[current.length - 1];
       if (prev && point.t - prev.t > gapMs) flush();
-      current.push(point);
+      current.push({ t: point.t, v: point.v });
     }
     flush();
     // Um marcador por ponto agregado quando eles cabem: é o que faz
     // 5 min, 15 min e 1 hora se distinguirem de relance.
+    const valuedPoints = drawPoints.filter(
+      (p): p is { t: number; v: number } => p.v !== null,
+    );
     const markers =
-      drawPoints.length <= 400
-        ? drawPoints.map((p) => ({ cx: x(p.t), cy: y(p.v) }))
+      valuedPoints.length <= 400
+        ? valuedPoints.map((p) => ({ cx: x(p.t), cy: y(p.v) }))
         : loneDots;
     return { segments: segs, dots: markers };
     // Só o domínio da escala importa para o desenho: durante o
@@ -731,7 +816,7 @@ function TrendChart({
   // inspeciona ao passar. touchAction "none": o gráfico é dono do
   // gesto — com "pan-y" o navegador do celular roubava o arrasto
   // (rolagem da página), disparava pointercancel e o arrasto era
-  // descartado. A página continua
+  // descartado (queixa do Paulo, 2026-12-30). A página continua
   // rolando a partir de fora do gráfico.
   //
   // O destino é ancorado no fim da janela efetiva do apertar, não na
@@ -945,7 +1030,7 @@ function TrendChart({
               vectorEffect="non-scaling-stroke"
             />
           )}
-          {!dragging && shownPoint && (
+          {!dragging && shownPoint && shownPoint[metric] !== null && (
             <circle
               cx={xOf(shownPoint.t)}
               cy={yOf(shownPoint[metric])}
@@ -959,7 +1044,7 @@ function TrendChart({
           </g>
         </svg>
         <div aria-hidden />
-        {/* Eixo X: tempo da janela efetiva, horário de São dono —
+        {/* Eixo X: tempo da janela efetiva, horário de São Paulo —
             durante o arrasto os rótulos já são os do trecho de
             destino, entrando e saindo pelas bordas. */}
         <div className="mt-1 overflow-hidden">
@@ -1018,7 +1103,7 @@ function TrendChart({
       </p>
 
       {/* Quadro do cursor: instante apontado + dia apontado. Sem
-          rótulo de média da resolução. */}
+          rótulo de média da resolução (Paulo, 2026-12-30). */}
       <div className="mt-3 rounded-xl bg-[var(--surface-2)] px-3 py-2.5">
         <p className="text-sm font-semibold">
           {instantLabel(shownPoint?.t ?? pointerT, data.bucketMinutes)}
@@ -1030,9 +1115,10 @@ function TrendChart({
               : " · sem leitura neste instante"}
           </span>
         </p>
-        <div className="mt-2 grid grid-cols-3 gap-2">
+        <div className="mt-2 grid grid-cols-2 gap-2 min-[480px]:grid-cols-4">
           {(Object.keys(METRICS) as Metric[]).map((key) => {
             const m = METRICS[key];
+            const value = shownPoint ? shownPoint[key] : null;
             return (
               <div key={key}>
                 <p
@@ -1042,9 +1128,7 @@ function TrendChart({
                   {m.label}
                 </p>
                 <p className="num mt-0.5 whitespace-nowrap text-base font-semibold">
-                  {shownPoint
-                    ? `${fmt(shownPoint[key], m.digits)} ${m.unit}`
-                    : "—"}
+                  {value !== null ? `${fmt(value, m.digits)} ${m.unit}` : "—"}
                 </p>
               </div>
             );
@@ -1176,6 +1260,37 @@ export function App() {
       void queryClient.invalidateQueries({ queryKey: ["climate-status"] });
     },
   });
+  // Calibração da iluminação (LDR, firmware v1.5.0): mesmo caminho
+  // do display — o botão manda o comando e espera a placa confirmar
+  // pelo light_pct/light_calibrated do estado republicado, sem
+  // otimismo. Apagar a calibração pede confirmação em dois toques.
+  const [lightNotice, setLightNotice] = useState<string | null>(null);
+  const [lightMode, setLightMode] = useState<"dark" | "light" | "reset" | null>(
+    null,
+  );
+  const [confirmLightReset, setConfirmLightReset] = useState(false);
+  const calibrateLight = useMutation({
+    mutationFn: (mode: "dark" | "light" | "reset") =>
+      api.calibrateLight({ mode }),
+    onMutate: (mode) => {
+      setLightMode(mode);
+      setLightNotice(null);
+      setConfirmLightReset(false);
+    },
+    onSuccess: (result) => setLightNotice(result.message),
+    onError: (error) =>
+      setLightNotice(
+        error instanceof Error
+          ? error.message
+          : "O comando de calibração falhou antes de responder.",
+      ),
+    onSettled: () => {
+      setLightMode(null);
+      void queryClient.invalidateQueries({ queryKey: ["climate-status"] });
+      void queryClient.invalidateQueries({ queryKey: ["climate-history"] });
+    },
+  });
+
   useEffect(() => {
     if (!configured || !isOwner) return;
     let cancelled = false;
@@ -1478,7 +1593,7 @@ export function App() {
     const num = (v: number, digits: number) =>
       v.toFixed(digits).replace(".", ",");
     const lines = [
-      "data_hora (America/Sao_Paulo);temperatura_c;umidade_pct;pressao_hpa",
+      "data_hora (America/Sao_Paulo);temperatura_c;umidade_pct;pressao_hpa;iluminacao_pct",
       ...hist.points.map((point) => {
         const when = new Date(point.t).toLocaleString("pt-BR", {
           day: "2-digit",
@@ -1489,7 +1604,7 @@ export function App() {
           second: "2-digit",
           timeZone: SP_TZ,
         });
-        return `${when};${num(point.temperatureC, 1)};${num(point.humidityPct, 1)};${num(point.pressureHpa, 1)}`;
+        return `${when};${num(point.temperatureC, 1)};${num(point.humidityPct, 1)};${num(point.pressureHpa, 1)};${point.lightPct !== null ? num(point.lightPct, 1) : ""}`;
       }),
     ];
     const blob = new Blob(["\uFEFF" + lines.join("\r\n")], {
@@ -1763,6 +1878,150 @@ export function App() {
               </>
             )}
 
+            {/* Iluminação ambiente do LDR (firmware v1.5.0, entrou via
+                OTA em 2027-01-01): percentual atual com selo honesto —
+                sem calibração válida o número é só a fração bruta do
+                sensor, e o cartão diz isso. Botões de calibração só
+                para o dono, mesmo caminho do display. */}
+            {configured && reading && (
+              <section className="mt-5 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
+                <div className="flex items-center justify-between gap-3">
+                  <h2 className="flex items-center gap-2 text-sm font-semibold uppercase tracking-wide text-[var(--dim)]">
+                    <Sun size={16} aria-hidden className="text-[var(--light)]" />
+                    Iluminação
+                  </h2>
+                  {reading.lightCalibrated !== null && (
+                    <span
+                      className="rounded-full border border-[var(--border)] px-2 py-0.5 text-[11px] font-bold"
+                      style={{
+                        color: reading.lightCalibrated
+                          ? "var(--ok)"
+                          : "var(--accent)",
+                      }}
+                    >
+                      {reading.lightCalibrated
+                        ? "calibrada"
+                        : "sem calibração"}
+                    </span>
+                  )}
+                </div>
+                {reading.lightPct !== null ? (
+                  <>
+                    <p className="num mt-2 text-[var(--light)]">
+                      <span className="text-5xl font-semibold leading-none">
+                        {fmt(reading.lightPct, 1)}
+                      </span>
+                      <span className="ml-1 text-2xl font-medium">%</span>
+                    </p>
+                    <div
+                      className="mt-3 h-2 overflow-hidden rounded-full bg-[var(--surface-2)]"
+                      role="img"
+                      aria-label={`Iluminação em ${fmt(reading.lightPct, 1)} por cento${reading.lightCalibrated ? ", calibrada" : ", sem calibração (percentual bruto do sensor)"}`}
+                    >
+                      <div
+                        className="h-full rounded-full bg-[var(--light)] transition-[width] duration-500"
+                        style={{
+                          width: `${Math.min(100, Math.max(0, reading.lightPct))}%`,
+                        }}
+                      />
+                    </div>
+                    <p className="mt-2 text-xs text-[var(--dim)]">
+                      {reading.lightCalibrated
+                        ? "0% é o escuro calibrado, 100% a luz total calibrada."
+                        : "Percentual bruto do sensor, ainda sem calibração: calibre o escuro e o claro para virar luz de verdade."}
+                      {reading.lightRaw !== null &&
+                        ` Sensor bruto: ${reading.lightRaw.toLocaleString("pt-BR")} de 4.095.`}
+                    </p>
+                  </>
+                ) : (
+                  <p className="mt-2 text-sm text-[var(--dim)]">
+                    A placa ainda não informa a iluminação — isso vem com
+                    o firmware v1.5.0 (LDR no GPIO4).
+                  </p>
+                )}
+                {isOwner && (
+                  <>
+                    <div
+                      className="mt-4 grid grid-cols-2 gap-3"
+                      role="group"
+                      aria-label="Calibrar a iluminação no escuro ou no claro"
+                    >
+                      <button
+                        type="button"
+                        disabled={calibrateLight.isPending}
+                        onClick={() => calibrateLight.mutate("dark")}
+                        className="flex items-center justify-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-4 py-3 font-bold disabled:opacity-60"
+                      >
+                        <Moon size={17} aria-hidden />
+                        {calibrateLight.isPending && lightMode === "dark"
+                          ? "Calibrando…"
+                          : "Calibrar escuro"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={calibrateLight.isPending}
+                        onClick={() => calibrateLight.mutate("light")}
+                        className="flex items-center justify-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-4 py-3 font-bold disabled:opacity-60"
+                      >
+                        <Sun size={17} aria-hidden />
+                        {calibrateLight.isPending && lightMode === "light"
+                          ? "Calibrando…"
+                          : "Calibrar claro"}
+                      </button>
+                    </div>
+                    <p className="mt-3 text-xs leading-relaxed text-[var(--dim)]">
+                      Para calibrar: deixe o sensor no escuro total, toque
+                      “Calibrar escuro” e mantenha assim até confirmar;
+                      depois luz total no sensor e “Calibrar claro”. A
+                      calibração fica guardada na placa. Também dá para
+                      pedir por voz: “calibra o escuro”.
+                    </p>
+                    {lightNotice && (
+                      <p role="status" className="mt-3 text-sm leading-relaxed">
+                        {lightNotice}
+                      </p>
+                    )}
+                    <div className="mt-3">
+                      {confirmLightReset ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm">
+                            Apagar a calibração guardada na placa?
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => calibrateLight.mutate("reset")}
+                            disabled={calibrateLight.isPending}
+                            className="rounded-xl bg-[var(--danger)] px-3 py-2 text-sm font-bold text-white disabled:opacity-60"
+                          >
+                            {calibrateLight.isPending &&
+                            lightMode === "reset"
+                              ? "Apagando…"
+                              : "Apagar"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmLightReset(false)}
+                            className="rounded-xl border border-[var(--border)] px-3 py-2 text-sm font-semibold"
+                          >
+                            Cancelar
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmLightReset(true)}
+                          disabled={calibrateLight.isPending}
+                          className="text-sm font-semibold text-[var(--danger)] disabled:opacity-60"
+                        >
+                          Apagar calibração
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </section>
+            )}
+
             {/* Histórico em duas camadas: minuto/30 dias + hora/3 anos */}
             {(configured || data.historyInfo.samples > 0) && (
               <section className="mt-5 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
@@ -1795,7 +2054,7 @@ export function App() {
                     ))}
                   </div>
                 </div>
-                <div className="mb-3 mt-3 flex gap-1" role="group" aria-label="Grandeza do gráfico">
+                <div className="mb-3 mt-3 flex flex-wrap gap-1" role="group" aria-label="Grandeza do gráfico">
                   {(Object.keys(METRICS) as Metric[]).map((key) => (
                     <button
                       key={key}
@@ -1838,7 +2097,7 @@ export function App() {
                 {/* Navegação no tempo: intervalo exibido + voltar/
                     avançar uma janela + Agora. Fica visível mesmo
                     numa janela sem leitura, para nunca prender o
-                    o dono no passado. */}
+                    Paulo no passado. */}
                 <div className="mb-3 rounded-xl bg-[var(--surface-2)] px-3 py-2.5">
                   <p className="num text-center text-[13px] font-semibold">
                     {windowLabel(displayedStartMs, displayedEndMs)}{" "}
@@ -2013,9 +2272,9 @@ export function App() {
               </section>
             )}
 
-            {/* Display OLED da estação: mesmo
+            {/* Display OLED da estação (Paulo, 2026-12-30): mesmo
                 controle do pedido por voz, aqui em botões, logo acima
-                da Saúde da placa. O estado
+                da Saúde da placa (pedido do Paulo, 2026-12-30). O estado
                 mostrado é o display_on que a placa publica; sem ele
                 (firmware anterior à v1.2.0), estado desconhecido. */}
             {configured && isOwner && (
@@ -2124,6 +2383,48 @@ export function App() {
                           [
                             "Firmware",
                             reading.firmware,
+                          ],
+                          [
+                            "Saúde",
+                            reading.health
+                              ? healthLabel(reading.health)
+                              : null,
+                          ],
+                          [
+                            "Atualização (OTA)",
+                            reading.ota
+                              ? otaLabel(reading.ota, reading.otaProgress)
+                              : null,
+                          ],
+                          [
+                            "Erro do OTA",
+                            reading.ota === "error" ? reading.otaError : null,
+                          ],
+                          [
+                            "Idade da leitura",
+                            reading.readingAgeS !== null
+                              ? readingAgeLabel(reading.readingAgeS)
+                              : null,
+                          ],
+                          [
+                            "Credenciais",
+                            reading.secretsSource
+                              ? secretsSourceLabel(reading.secretsSource)
+                              : null,
+                          ],
+                          [
+                            "Iluminação (bruta)",
+                            reading.lightRaw !== null
+                              ? `${reading.lightRaw.toLocaleString("pt-BR")} de 4.095`
+                              : null,
+                          ],
+                          [
+                            "Calibração da luz",
+                            reading.lightCalibrated !== null
+                              ? reading.lightCalibrated
+                                ? "válida (escuro e claro)"
+                                : "sem calibração completa"
+                              : null,
                           ],
                           [
                             "Temperatura do chip",

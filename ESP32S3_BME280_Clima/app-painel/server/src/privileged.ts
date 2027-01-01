@@ -1,17 +1,25 @@
 // Backend MQTT client for the sensor board: reads its retained state
-// and, since o dono asked for display control in the panel, publishes exactly one
-// command — display=on or display=off — to esp32-clima/cmd, never
-// retained, confirming through the display_on field the board
-// force-publishes in its state right after applying the command
-// (firmware v1.2.0+). No other command is ever published.
+// and publishes exactly three commands to esp32-clima/cmd, never
+// retained — display=on/off (Paulo, 2026-12-30, by voice through
+// Amora and by button in the panel), confirmed through the display_on
+// the board force-publishes after applying it (firmware v1.2.0+); and
+// ota=<url-https>|<sha256> (Paulo, 2027-01-01: Amora compiles,
+// generates the .bin and does the OTA fully automatically), confirmed
+// through the ota="downloading" the board publishes when the download
+// starts (firmware v1.3.2+); and light=cal_dark / light=cal_light /
+// light=cal_reset (Paulo, 2027-01-01, the LDR function that entered
+// via OTA in v1.5.0), confirmed through the light_pct /
+// light_calibrated the board republishes. No other command is ever
+// published.
 //
 // Why here and not in the browser: the Space iframe could not complete
-// the WSS subscription to broker.mqtty.com:8884, so the read moved to the backend. The
+// the WSS subscription to broker.mqtty.com:8884 (handshake timed out on
+// Paulo's phone, 2026-12-28), so the read moved to the backend. The
 // esp32-clima credential stays server-side: it arrives as this contract's
 // argument from the action that loaded it from live_config, and is never
 // returned to the browser, logged, or included in any message.
 //
-// Transport, proven from this VM: direct TLS to the broker
+// Transport, proven from this VM on 2026-12-28: direct TLS to the broker
 // is intercepted (wrong-version), so the socket goes through the egress
 // proxy from the environment (HTTP CONNECT, IPv4 — node:net under Bun
 // hangs on the proxy's IPv6 address), then TLS with certificate
@@ -40,7 +48,8 @@ const AFTER_SUBACK_WAIT_MS = 2500;
 // give it a short grace, then finish instead of holding the read (and
 // the app's continuous read loop) hostage. Availability is subscribed
 // first so its retained value usually lands before the state and this
-// grace never runs at all.
+// grace never runs at all (measured 2026-12-28: full setup to CONNACK
+// is ~0.5s, so a 700ms grace was doubling every read).
 const STATE_GRACE_MS = 200;
 
 export const privileged = definePrivilegedContracts({
@@ -89,6 +98,73 @@ export const privileged = definePrivilegedContracts({
     }),
     timeoutMs: 30000,
   },
+  sendLightCommand: {
+    request: z.object({
+      username: z.string().min(1).max(128),
+      password: z.string().min(1).max(256),
+      // dark = current light becomes 0%, light = 100%, reset erases
+      // the calibration in the board's NVS (firmware v1.5.0+).
+      mode: z.enum(["dark", "light", "reset"]),
+    }),
+    response: z.object({
+      outcome: z.enum([
+        "ok",
+        "sent-unconfirmed",
+        "board-offline",
+        "unsupported-firmware",
+        "auth-error",
+        "no-permission",
+        "network-error",
+        "timeout",
+        "broker-busy",
+      ]),
+      message: z.string().max(600),
+      statePayload: z.string().max(8192).nullable(),
+      availability: z.enum(["online", "offline"]).nullable(),
+      lightPct: z.number().nullable(),
+      lightCalibrated: z.boolean().nullable(),
+    }),
+    // Retained wait + publish + up to 15s waiting for the board to
+    // republish on its publish interval (10s by default) with the
+    // percentage already computed from the new calibration.
+    timeoutMs: 35000,
+  },
+  sendOtaCommand: {
+    request: z.object({
+      username: z.string().min(1).max(128),
+      password: z.string().min(1).max(256),
+      // Exact .bin URL + SHA-256 Amora compiled and hosted; validated
+      // again in actions.ts (HTTPS, host the board accepts) before
+      // this contract is ever called.
+      url: z.string().min(9).max(383),
+      sha256: z.string().regex(/^[0-9a-f]{64}$/),
+      expectedVersion: z.string().max(32).nullable(),
+    }),
+    response: z.object({
+      outcome: z.enum([
+        "ok",
+        "completed",
+        "sent-unconfirmed",
+        "rejected",
+        "already-downloading",
+        "unsupported-firmware",
+        "board-offline",
+        "auth-error",
+        "no-permission",
+        "network-error",
+        "timeout",
+        "broker-busy",
+      ]),
+      message: z.string().max(600),
+      statePayload: z.string().max(8192).nullable(),
+      availability: z.enum(["online", "offline"]).nullable(),
+      firmwareBefore: z.string().max(32).nullable(),
+    }),
+    // Retained wait + publish + up to 20s waiting for the board to
+    // republish with ota="downloading" (it force-publishes when the
+    // download starts, so this is normally a few seconds).
+    timeoutMs: 45000,
+  },
 });
 
 type ReadResult = z.infer<(typeof privileged)["readSensorState"]["response"]>;
@@ -125,7 +201,7 @@ function connectPacket(username: string, password: string): Buffer {
   // FIXED client ID, per MQTTY's docs ("unique per device and fixed
   // across reconnects"): a random ID per read made every read a brand
   // new "device", filling the account's device slots until the broker
-  // refused connections with code 3. One fixed
+  // refused connections with code 3 (measured 2026-12-29). One fixed
   // ID = one slot, reused by every read. The reader gate in actions.ts
   // guarantees only one connection uses it at a time, so there is no
   // duplicate-ID takeover either.
@@ -154,26 +230,32 @@ function subscribePacket(): Buffer {
   return mqttPacket(0x82, body);
 }
 
-// QoS 1 publish of the one command this panel may send, never
-// retained: a retained display=off would re-apply on every board
-// reconnect and fight o dono turning it back on.
-function publishDisplayPacket(on: boolean): Buffer {
+// QoS 1 publish of a board command, never retained: a retained
+// display=off would re-apply on every board reconnect and fight Paulo
+// turning it back on, and a retained ota=... would re-trigger an
+// update on every reconnect.
+function publishCommandPacket(payload: string): Buffer {
   const body = Buffer.concat([
     encodeString(CMD_TOPIC),
     Buffer.from([0, 2]), // packet id 2, awaited in the PUBACK
-    Buffer.from(on ? "display=on" : "display=off", "utf8"),
+    Buffer.from(payload, "utf8"),
   ]);
   return mqttPacket(0x32, body); // PUBLISH, QoS 1, retain 0
 }
 
-function displayOnFromPayload(payload: string | null): boolean | null {
+function stateField(payload: string | null, field: string): unknown {
   if (!payload) return null;
   try {
     const parsed = JSON.parse(payload) as Record<string, unknown>;
-    return typeof parsed.display_on === "boolean" ? parsed.display_on : null;
+    return parsed[field] ?? null;
   } catch {
     return null;
   }
+}
+
+function displayOnFromPayload(payload: string | null): boolean | null {
+  const value = stateField(payload, "display_on");
+  return typeof value === "boolean" ? value : null;
 }
 
 // ---- WebSocket framing (client side, masked) ----
@@ -343,7 +425,7 @@ async function readSensorState(args: {
 }): Promise<ReadResult> {
   const username = args.username.trim();
   const password = args.password.trim();
-  // Phase timings, reported in the result message:
+  // Phase timings, reported in the result message: on 2026-12-28
   // reads were taking the full 18s overall timeout in production
   // while a standalone probe connected in ~0.5s, and nobody could see
   // which phase ate the time.
@@ -362,7 +444,8 @@ async function readSensorState(args: {
   // The connect deadline timer MUST be cleared once the socket opens:
   // left running, it kept the privileged process alive for the full
   // 18s after the result was already ready at ~0.9s, so every read
-  // was delivered 18s late.
+  // was delivered 18s late (measured 2026-12-28 — the real cause of
+  // the "demorando para atualizar", not the polling interval).
   let connectTimer: ReturnType<typeof setTimeout> | null = null;
   try {
     socket = await Promise.race([
@@ -696,34 +779,63 @@ async function readSensorState(args: {
   });
 }
 
-// ---- The display command ----
+// ---- Board commands: display and OTA ----
 //
-// One connection, same fixed client ID and gate as the reader: subscribe
-// to state + availability, look at the retained values first (an offline
-// board never receives a non-retained command, so say so instead of
-// pretending), publish display=on/off QoS 1, and wait for the PUBACK
-// plus the state the board force-publishes after applying it, whose
-// display_on is the real confirmation. Sent-but-unconfirmed is reported
-// as exactly that — older firmware ignores the command and never
-// publishes display_on.
+// One connection, same fixed client ID and gate as the reader:
+// subscribe to state + availability, look at the retained values first
+// (an offline board never receives a non-retained command, so say so
+// instead of pretending), publish the command QoS 1, and wait for the
+// PUBACK plus the state the board republishes after applying it —
+// display_on for the display, ota="downloading" for the OTA. The
+// per-command spec decides, from the retained state, whether to
+// publish at all (precheck) and whether a republished state confirms,
+// rejects, or completes the command (evaluate). Sent-but-unconfirmed
+// is reported as exactly that — older firmware ignores the command
+// and never publishes the confirming field.
 
 type DisplayResult = z.infer<
   (typeof privileged)["sendDisplayCommand"]["response"]
 >;
+type OtaResult = z.infer<(typeof privileged)["sendOtaCommand"]["response"]>;
+type LightResult = z.infer<
+  (typeof privileged)["sendLightCommand"]["response"]
+>;
+
+type CommandVerdict = { outcome: string; message: string };
+
+interface BoardCommandSpec<R> {
+  payload: string;
+  // Infinitive phrase for connection-failure messages ("ligar o
+  // display", "disparar a atualização do firmware").
+  purpose: string;
+  confirmWaitMs: number;
+  // Runs on the retained state before publishing; a verdict means
+  // "do not publish, report this instead" (board offline is handled
+  // by the shared code before this).
+  precheck: (statePayload: string | null) => CommandVerdict | null;
+  // Runs on every state republished after the publish (and once when
+  // the PUBACK lands); a verdict finishes the command.
+  evaluate: (statePayload: string | null) => CommandVerdict | null;
+  unconfirmedMessage: (statePayload: string | null) => string;
+  makeResult: (
+    outcome: string,
+    message: string,
+    statePayload: string | null,
+    availability: "online" | "offline" | null,
+  ) => R;
+}
 
 const RETAINED_WAIT_MS = 900;
-const CONFIRM_WAIT_MS = 6000;
+const DISPLAY_CONFIRM_WAIT_MS = 6000;
+const OTA_CONFIRM_WAIT_MS = 20000;
 const PUBACK_WAIT_MS = 4000;
 
-async function sendDisplayCommand(args: {
-  username: string;
-  password: string;
-  on: boolean;
-}): Promise<DisplayResult> {
+async function sendBoardCommand<R>(
+  args: { username: string; password: string },
+  spec: BoardCommandSpec<R>,
+): Promise<R> {
   const username = args.username.trim();
   const password = args.password.trim();
-  const on = args.on;
-  const label = on ? "ligar" : "desligar";
   let connectTimer: ReturnType<typeof setTimeout> | null = null;
   let socket: TLSSocket;
   try {
@@ -739,17 +851,16 @@ async function sendDisplayCommand(args: {
   } catch (error) {
     if (connectTimer) clearTimeout(connectTimer);
     const detail = error instanceof Error ? error.message : String(error);
-    return {
-      outcome: detail.includes("tempo esgotado") ? "timeout" : "network-error",
-      message: `Não alcancei o MQTTY para ${label} o display: ${detail}.`,
-      statePayload: null,
-      availability: null,
-      displayOn: null,
-    };
+    return spec.makeResult(
+      detail.includes("tempo esgotado") ? "timeout" : "network-error",
+      `Não alcancei o MQTTY para ${spec.purpose}: ${detail}.`,
+      null,
+      null,
+    );
   }
   if (connectTimer) clearTimeout(connectTimer);
 
-  return new Promise<DisplayResult>((resolve) => {
+  return new Promise<R>((resolve) => {
     let done = false;
     let phase:
       | "upgrade"
@@ -768,7 +879,7 @@ async function sendDisplayCommand(args: {
     let confirmTimer: ReturnType<typeof setTimeout> | null = null;
     let pubackTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const finish = (result: DisplayResult) => {
+    const finish = (result: R) => {
       if (done) return;
       done = true;
       clearTimeout(overallTimer);
@@ -787,25 +898,17 @@ async function sendDisplayCommand(args: {
       resolve(result);
     };
 
-    const failWith = (
-      outcome: DisplayResult["outcome"],
-      message: string,
-    ): DisplayResult => ({
-      outcome,
-      message,
-      statePayload,
-      availability,
-      displayOn: displayOnFromPayload(statePayload),
-    });
+    const failWith = (outcome: string, message: string): R =>
+      spec.makeResult(outcome, message, statePayload, availability);
 
     const overallTimer = setTimeout(() => {
       finish(
         failWith(
           "timeout",
-          `Tempo esgotado tentando ${label} o display pelo MQTTY. Tente de novo.`,
+          `Tempo esgotado tentando ${spec.purpose} pelo MQTTY. Tente de novo.`,
         ),
       );
-    }, OVERALL_TIMEOUT_MS + CONFIRM_WAIT_MS);
+    }, OVERALL_TIMEOUT_MS + spec.confirmWaitMs);
 
     const decideAndPublish = () => {
       if (done || published || phase !== "collecting-retained") return;
@@ -814,14 +917,19 @@ async function sendDisplayCommand(args: {
         finish(
           failWith(
             "board-offline",
-            `A placa consta offline, então o comando de ${label} o display não foi enviado (ele não fica guardado no broker). Quando a placa voltar, peça de novo.`,
+            `A placa consta offline, então o comando para ${spec.purpose} não foi enviado (ele não fica guardado no broker). Quando a placa voltar, peça de novo.`,
           ),
         );
         return;
       }
+      const precheck = spec.precheck(statePayload);
+      if (precheck) {
+        finish(failWith(precheck.outcome, precheck.message));
+        return;
+      }
       phase = "awaiting-confirm";
       published = true;
-      socket.write(wsFrame(0x2, publishDisplayPacket(on)));
+      socket.write(wsFrame(0x2, publishCommandPacket(spec.payload)));
       pubackTimer = setTimeout(() => {
         if (!puback) {
           finish(
@@ -833,34 +941,16 @@ async function sendDisplayCommand(args: {
         }
       }, PUBACK_WAIT_MS);
       confirmTimer = setTimeout(() => {
-        const displayOn = displayOnFromPayload(statePayload);
         finish(
-          failWith(
-            "sent-unconfirmed",
-            displayOn === null
-              ? `Comando de ${label} o display enviado, mas a placa não confirmou: o estado dela ainda não traz display_on (firmware anterior à v1.2.0 ignora esse comando). Grave a v1.2.0 para o controle funcionar e confirmar.`
-              : `Comando de ${label} o display enviado e aceito pelo MQTTY, mas a placa ainda não confirmou a troca no estado dela. Confira a telinha; se não mudou, peça de novo.`,
-          ),
+          failWith("sent-unconfirmed", spec.unconfirmedMessage(statePayload)),
         );
-      }, CONFIRM_WAIT_MS);
+      }, spec.confirmWaitMs);
     };
 
     const checkConfirmed = () => {
-      if (
-        published &&
-        puback &&
-        displayOnFromPayload(statePayload) === on
-      ) {
-        finish({
-          outcome: "ok",
-          message: on
-            ? "Display ligado — a placa confirmou."
-            : "Display desligado — a placa confirmou.",
-          statePayload,
-          availability,
-          displayOn: on,
-        });
-      }
+      if (!published || !puback) return;
+      const verdict = spec.evaluate(statePayload);
+      if (verdict) finish(failWith(verdict.outcome, verdict.message));
     };
 
     const handlePublish = (flags: number, body: Buffer) => {
@@ -1032,7 +1122,7 @@ async function sendDisplayCommand(args: {
                   )
                 : failWith(
                     "network-error",
-                    `A conexão com o MQTTY caiu antes de ${label} o display.`,
+                    `A conexão com o MQTTY caiu antes de ${spec.purpose}.`,
                   ),
           );
           return;
@@ -1067,7 +1157,7 @@ async function sendDisplayCommand(args: {
               )
             : failWith(
                 "network-error",
-                `A conexão com o MQTTY caiu antes de ${label} o display.`,
+                `A conexão com o MQTTY caiu antes de ${spec.purpose}.`,
               ),
       );
     });
@@ -1079,7 +1169,261 @@ async function sendDisplayCommand(args: {
   });
 }
 
+async function sendDisplayCommand(args: {
+  username: string;
+  password: string;
+  on: boolean;
+}): Promise<DisplayResult> {
+  const on = args.on;
+  const label = on ? "ligar" : "desligar";
+  return sendBoardCommand<DisplayResult>(args, {
+    payload: on ? "display=on" : "display=off",
+    purpose: `${label} o display`,
+    confirmWaitMs: DISPLAY_CONFIRM_WAIT_MS,
+    precheck: () => null,
+    evaluate: (statePayload) =>
+      displayOnFromPayload(statePayload) === on
+        ? {
+            outcome: "ok",
+            message: on
+              ? "Display ligado — a placa confirmou."
+              : "Display desligado — a placa confirmou.",
+          }
+        : null,
+    unconfirmedMessage: (statePayload) =>
+      displayOnFromPayload(statePayload) === null
+        ? `Comando de ${label} o display enviado, mas a placa não confirmou: o estado dela ainda não traz display_on (firmware anterior à v1.2.0 ignora esse comando). Grave a v1.2.0 para o controle funcionar e confirmar.`
+        : `Comando de ${label} o display enviado e aceito pelo MQTTY, mas a placa ainda não confirmou a troca no estado dela. Confira a telinha; se não mudou, peça de novo.`,
+    makeResult: (outcome, message, statePayload, availability) => ({
+      outcome: outcome as DisplayResult["outcome"],
+      message,
+      statePayload,
+      availability,
+      displayOn: displayOnFromPayload(statePayload),
+    }),
+  });
+}
+
+async function sendLightCommand(args: {
+  username: string;
+  password: string;
+  mode: "dark" | "light" | "reset";
+}): Promise<LightResult> {
+  const mode = args.mode;
+  const purpose =
+    mode === "dark"
+      ? "calibrar o escuro da iluminação"
+      : mode === "light"
+        ? "calibrar o claro da iluminação"
+        : "apagar a calibração da iluminação";
+  // Baseline from the retained state, captured in precheck. The board
+  // force-publishes right after applying the command, but that first
+  // republish still carries the previous reading (same sequence, old
+  // percentage) — only a state with a newer sequence was measured
+  // with the new calibration, so confirmation waits for that (the
+  // next regular publish, 10s by default).
+  let baselineSequence: number | null = null;
+  let baselineCalibrated: boolean | null = null;
+  const pctLabel = (statePayload: string | null): string => {
+    const pct = stateField(statePayload, "light_pct");
+    return typeof pct === "number"
+      ? `${pct.toFixed(1).replace(".", ",")}%`
+      : "—";
+  };
+  return sendBoardCommand<LightResult>(args, {
+    payload:
+      mode === "dark"
+        ? "light=cal_dark"
+        : mode === "light"
+          ? "light=cal_light"
+          : "light=cal_reset",
+    purpose,
+    confirmWaitMs: 15000,
+    precheck: (statePayload) => {
+      const sequence = stateField(statePayload, "sequence");
+      baselineSequence = typeof sequence === "number" ? sequence : null;
+      const calibrated = stateField(statePayload, "light_calibrated");
+      baselineCalibrated =
+        typeof calibrated === "boolean" ? calibrated : null;
+      if (statePayload !== null && baselineCalibrated === null) {
+        const firmware = stateField(statePayload, "firmware");
+        return {
+          outcome: "unsupported-firmware",
+          message: `A placa está na v${typeof firmware === "string" && firmware ? firmware : "?"} e o estado dela ainda não traz os campos de iluminação: esse firmware não tem o LDR nem aceita calibração (isso vem com a v1.5.0). O comando não foi enviado.`,
+        };
+      }
+      return null;
+    },
+    evaluate: (statePayload) => {
+      const sequence = stateField(statePayload, "sequence");
+      const fresh =
+        typeof sequence === "number" &&
+        (baselineSequence === null || sequence > baselineSequence);
+      if (!fresh) return null;
+      const calibrated = stateField(statePayload, "light_calibrated");
+      const pct = stateField(statePayload, "light_pct");
+      if (mode === "reset") {
+        return calibrated === false
+          ? {
+              outcome: "ok",
+              message:
+                "Calibração da iluminação apagada — a placa confirmou (sem calibração). O percentual volta a ser só a fração bruta do sensor até calibrar escuro e claro de novo.",
+            }
+          : null;
+      }
+      if (calibrated === true && typeof pct === "number") {
+        const atEnd = mode === "dark" ? pct <= 15 : pct >= 85;
+        if (atEnd) {
+          return {
+            outcome: "ok",
+            message:
+              mode === "dark"
+                ? `Escuro calibrado — a placa confirmou: iluminação em ${pctLabel(statePayload)} com a calibração válida.`
+                : `Claro calibrado — a placa confirmou: iluminação em ${pctLabel(statePayload)} com a calibração válida.`,
+          };
+        }
+      }
+      return null;
+    },
+    unconfirmedMessage: (statePayload) => {
+      const calibrated = stateField(statePayload, "light_calibrated");
+      if (calibrated === null) {
+        return "Comando de calibração enviado e aceito pelo MQTTY, mas a placa não confirmou: o estado dela ainda não traz os campos de iluminação (firmware anterior à v1.5.0 ignora esse comando).";
+      }
+      if (mode === "reset") {
+        return "Comando para apagar a calibração enviado e aceito pelo MQTTY, mas a placa ainda mostra a calibração válida no estado dela. Confira a iluminação no painel em seguida; se continuar calibrada, peça de novo.";
+      }
+      if (calibrated === false) {
+        const other = mode === "dark" ? "claro" : "escuro";
+        const condition =
+          mode === "dark"
+            ? "luz total no sensor"
+            : "escuro total no sensor";
+        return `Comando enviado e a placa republicou o estado, mas a iluminação continua sem calibração completa (${pctLabel(statePayload)}, percentual bruto do sensor). Se este foi o primeiro ponto, ele ficou guardado na placa: agora deixe ${condition} e calibre o ${other} para fechar a calibração. Se os dois pontos já tinham sido calibrados, a placa pode ter recusado este por escuro e claro estarem perto demais — refaça com diferença maior entre escuro total e luz total, mantendo cada condição até confirmar.`;
+      }
+      return `Comando enviado e aceito pelo MQTTY, mas a placa não confirmou a calibração nova: ela segue calibrada e a iluminação está em ${pctLabel(statePayload)}, longe do ${mode === "dark" ? "0% do escuro" : "100% do claro"}. A placa recusa um ponto que deixe escuro e claro perto demais, ou a luz mudou durante a espera — mantenha ${mode === "dark" ? "o escuro total" : "a luz total"} no sensor e peça de novo.`;
+    },
+    makeResult: (outcome, message, statePayload, availability) => {
+      const pct = stateField(statePayload, "light_pct");
+      const calibrated = stateField(statePayload, "light_calibrated");
+      return {
+        outcome: outcome as LightResult["outcome"],
+        message,
+        statePayload,
+        availability,
+        lightPct: typeof pct === "number" ? pct : null,
+        lightCalibrated: typeof calibrated === "boolean" ? calibrated : null,
+      };
+    },
+  });
+}
+
+async function sendOtaCommand(args: {
+  username: string;
+  password: string;
+  url: string;
+  sha256: string;
+  expectedVersion: string | null;
+}): Promise<OtaResult> {
+  const expectedVersion = args.expectedVersion;
+  // Baseline from the retained state, captured in precheck: which
+  // firmware was running and whether an old ota_error was already
+  // sitting there (a republished state still carrying that same old
+  // error is not a rejection of this command — the board processes
+  // the command before its next publish, and an accepted OTA only
+  // flips ota to "downloading" when the download actually starts).
+  let firmwareBefore: string | null = null;
+  let baselineOta: string | null = null;
+  let baselineError: string | null = null;
+  const versionLabel = expectedVersion ? ` para a v${expectedVersion}` : "";
+  return sendBoardCommand<OtaResult>(args, {
+    payload: `ota=${args.url}|${args.sha256}`,
+    purpose: "disparar a atualização do firmware",
+    confirmWaitMs: OTA_CONFIRM_WAIT_MS,
+    precheck: (statePayload) => {
+      const firmware = stateField(statePayload, "firmware");
+      firmwareBefore =
+        typeof firmware === "string" && firmware ? firmware.slice(0, 32) : null;
+      const ota = stateField(statePayload, "ota");
+      baselineOta = typeof ota === "string" ? ota : null;
+      const error = stateField(statePayload, "ota_error");
+      baselineError = typeof error === "string" ? error : null;
+      if (statePayload !== null && baselineOta === null) {
+        return {
+          outcome: "unsupported-firmware",
+          message: `A placa está na v${firmwareBefore ?? "?"} e o estado dela ainda não traz o campo ota: esse firmware não aceita comando de atualização (isso vem com a v1.3.2). O comando não foi enviado — a primeira gravação com OTA precisa ser via USB, com esquema de partições com slots OTA.`,
+        };
+      }
+      if (baselineOta === "downloading") {
+        const progress = stateField(statePayload, "ota_progress");
+        return {
+          outcome: "already-downloading",
+          message: `A placa já está baixando uma atualização${typeof progress === "number" ? ` (${Math.round(progress)}%)` : ""}, então nenhum comando novo foi enviado. Acompanhe pelo estado dela (ota/ota_progress) até ela reiniciar na versão nova.`,
+        };
+      }
+      return null;
+    },
+    evaluate: (statePayload) => {
+      const ota = stateField(statePayload, "ota");
+      if (ota === "downloading") {
+        const progress = stateField(statePayload, "ota_progress");
+        return {
+          outcome: "ok",
+          message: `Atualização${versionLabel} disparada — a placa confirmou e já está baixando o firmware${typeof progress === "number" ? ` (${Math.round(progress)}%)` : ""}. Ela só grava e reinicia se o SHA-256 conferir; acompanhe pelo estado dela até voltar${expectedVersion ? ` na v${expectedVersion}` : " na versão nova"} (prazo do download na placa: 5 minutos).`,
+        };
+      }
+      const firmware = stateField(statePayload, "firmware");
+      if (
+        expectedVersion &&
+        firmware === expectedVersion &&
+        firmwareBefore !== null &&
+        firmwareBefore !== expectedVersion &&
+        ota === "idle"
+      ) {
+        return {
+          outcome: "completed",
+          message: `Atualização concluída — a placa já voltou na v${expectedVersion} e está em espera (ota idle).`,
+        };
+      }
+      if (ota === "error") {
+        const error = stateField(statePayload, "ota_error");
+        const errorText = typeof error === "string" ? error : null;
+        // A fresh rejection (idle before, or a new error text) is the
+        // board refusing this command — cooldown of 10 minutes
+        // between attempts is the usual cause.
+        if (baselineOta !== "error" || errorText !== baselineError) {
+          return {
+            outcome: "rejected",
+            message: `A placa recusou a atualização${errorText ? `: ${errorText}` : ""}. Ela continua na v${firmwareBefore ?? "atual"}; se for o cooldown, aguarde 10 minutos entre tentativas e peça de novo.`,
+          };
+        }
+      }
+      return null;
+    },
+    unconfirmedMessage: (statePayload) => {
+      const ota = stateField(statePayload, "ota");
+      const error = stateField(statePayload, "ota_error");
+      if (ota === null) {
+        return "Comando de atualização enviado e aceito pelo MQTTY, mas a placa não confirmou: o estado dela ainda não traz o campo ota (firmware anterior à v1.3.2 ignora esse comando). Grave a v1.3.2 ou mais nova via USB para o OTA automático funcionar.";
+      }
+      if (ota === "error" && typeof error === "string") {
+        return `Comando de atualização enviado, mas a placa não entrou em download e o estado dela mostra ota=error (${error}) — pode ser o cooldown de 10 minutos entre tentativas. Ela continua na v${firmwareBefore ?? "atual"}; aguarde e peça de novo.`;
+      }
+      return `Comando de atualização${versionLabel} enviado e aceito pelo MQTTY, mas a placa ainda não confirmou o início do download no estado dela. Confira o estado (ota/ota_progress) em seguida; se continuar em espera, peça de novo respeitando o cooldown de 10 minutos.`;
+    },
+    makeResult: (outcome, message, statePayload, availability) => ({
+      outcome: outcome as OtaResult["outcome"],
+      message,
+      statePayload,
+      availability,
+      firmwareBefore,
+    }),
+  });
+}
+
 export const privilegedHandlers = definePrivilegedHandlers(privileged, {
   readSensorState,
   sendDisplayCommand,
+  sendLightCommand,
+  sendOtaCommand,
 });
