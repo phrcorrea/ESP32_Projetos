@@ -146,8 +146,46 @@ GitHub para regravar quando quiser).
   visualmente, pálpebras sobre os dois olhos. Imagem de 2.691.072
   bytes, SHA-256
   `a8c99841fd9dd7865ae3b52ddb7215216fde33f1113993dc3f90d91a20d26d6a`,
+  compilada e conferida sem token. A release `amora-voz-v1.2.2` foi
+  publicada, a placa atualizou pelo ar direto dela e voltou online na
+  1.2.2 — OTA provado de novo.
+- Retorno do dono na placa com a 1.2.2: o tamanho ficou bom e a
+  piscada melhorou, mas uma parte da orelha ainda ficava parada quando
+  a cabecinha mexia, e a movimentação da boca não ficou legal,
+  principalmente falando. Pedido dele: outra solução, totalmente
+  diferente, que realmente corrija essas questões — a cabeça se
+  movimentando como um shape separado do corpo, retirando a orelha de
+  trás —, com qualidade, e **nenhuma versão nova antes de ele aprovar
+  a prévia**.
+- A primeira prévia em camadas foi reprovada pelo dono. Direção dele:
+  revisão geral do avatar a partir do avatar atual, sentada de frente
+  e sem a cobra aparecendo atrás da cabeça, para o shape da cabecinha
+  se movimentar com menos problema; construção pelo Modo SpaceX. A
+  base antiga estava de pé, com a cobra atrás da cabeça — era isso que
+  vazava na rotação. A pose foi trocada, não os parâmetros: sentada de
+  frente, simétrica, cobra só enrolada no pescoço com a cabecinha na
+  frente do peito, nada atrás das orelhas, mesma identidade.
+- A prévia revisada ficou bem melhor no julgamento dele, com um pedido
+  final: trabalho mais refinado na boca e mais quadros na
+  movimentação dela, alinhados com o movimento, principalmente
+  falando. A boca foi refeita (linha de gatinha em espera; falando,
+  lábios se separando com interior e linguinha discreta, abertura em
+  12 níveis suaves) e a prévia, desenhada também na telinha da placa,
+  foi **aprovada pelo dono em 2026-12-31 às 21:57**.
+- Implementação **1.2.3**: a prévia aprovada em duas camadas
+  pré-renderizadas embutidas (`amora_layers.h`): corpo sem cabeça, sem
+  orelha fantasma atrás, e cabecinha inteira como shape separado com
+  alpha, girando como peça única em torno do pescoço; piscada por
+  variante de olhos fechados; boca refinada em coordenadas locais da
+  cabeça, abertura contínua quantizada em 12 níveis a partir do nível
+  da voz; estrelinhas, coraçãozinhos no toque sem pulo, nome no topo,
+  anéis por estado. O overlay elíptico antigo saiu. Voz ao vivo,
+  `device.update` e precedência da embutida preservados. Imagem de
+  2.822.144 bytes, SHA-256
+  `950154e1d60faaae21de08b2b211971286fd0a63e87444a4c4d508b4167c9ce0`,
   compilada e conferida sem token. **Prova na placa ainda pendente**:
-  release `amora-voz-v1.2.2` a subir e atualização a disparar.
+  release `amora-voz-v1.2.3` a subir e atualização a disparar; FPS,
+  visual final e boca com a voz real só a placa confirma.
 
 ## Próximas etapas do desenho
 

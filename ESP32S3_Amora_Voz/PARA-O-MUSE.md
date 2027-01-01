@@ -11,15 +11,19 @@ armadilhas já aprendidas na prática.
   commit `14f8952`), build `fnk0104b`, com `MUSE_CALLS=1` para a voz ao
   vivo experimental (`CONFIG_MUSE_REALTIME_VOICE=y`). Não reinvente
   transporte, pareamento, transcrição ou interface: o SDK já faz.
-- **Alteração nossa**: `amora-voz.patch` (8 arquivos sobre o commit
+- **Alteração nossa**: `amora-voz.patch` (9 arquivos sobre o commit
   `14f8952`): comando próprio `device.update` anunciado no registro da
   sessão e despachado só na sessão pareada, chamando o motor OTA que já
   existe no SDK (`app_start_remote_ota` → `ota_start`: recusa URL
   não-HTTPS, recusa imagem não mais nova salvo `force`, grava no slot
   ocioso e reinicia com health check/rollback); identidade da Amora na
-  tela (imagem aprovada embutida em `esp32/main/amora_fallback.h`,
-  desenhada a 88% do canvas de 240x240 sobre fundo preto com margem,
-  animação própria por cima, fonte padrão "My Muse", nome no topo);
+  tela em duas camadas pré-renderizadas embutidas
+  (`esp32/components/muse/amora_layers.h`): pose sentada de frente,
+  cobra só no pescoço, corpo sem cabeça e cabecinha inteira como shape
+  separado com alpha girando como peça única, desenhada a 88% do
+  canvas de 240x240 sobre fundo preto com margem, piscada por variante
+  de olhos fechados, boca refinada abrindo em 12 níveis com o nível da
+  voz, fonte padrão "My Muse", nome no topo;
   precedência da embutida sobre a sincronizada
   (`AMORA_EMBEDDED_FIRST` em `esp32/main/avatar_sync.c`); amarração
   tolerante do avatar sincronizado; e `esp32/version.txt` para
@@ -99,6 +103,13 @@ atualizou.
   (`AMORA_EMBEDDED_FIRST`) e mede a geometria do rosto na imagem.
   Confira visualmente qualquer imagem embutida nova antes de compilar:
   extraia o header para PNG e olhe.
+- **Overlay elíptico sobre imagem inteira não corrige orelha**: rotacionar
+  uma elipse com feather sobre a imagem deixa a orelha original parada
+  aparecer por baixo na borda, e geometria nenhuma resolve — é o
+  processo que está errado. A 1.2.3 troca o desenho: pose sentada de
+  frente sem cobra atrás da cabeça, corpo sem cabeça e cabecinha como
+  camada separada. Mudança visual na identidade só depois de prévia
+  aprovada pelo dono, incluindo quadro desenhado na telinha da placa.
 - Compilar não prova funcionamento: só afirme que algo funciona depois de
   prova na placa confirmada pelo dono. Uma variável por vez.
 - ESP-IDF tem que ser **v6.0.3 exato**; outras versões não são suportadas
