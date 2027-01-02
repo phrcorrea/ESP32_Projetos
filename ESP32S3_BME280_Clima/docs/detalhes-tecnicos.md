@@ -75,8 +75,25 @@ OTA e ao reset de credenciais), **padrão `auto`**.
 - O estado publica `"night_mode"` (`auto|on|off`) e
   `"night_active"` (true/false); transições e o comando `night=`
   forçam publicação imediata. No painel, os botões ficam no
-  cartão **Display da estação** (Automático/Ligado/Desligado),
-  mostrando o estado real vindo da placa.
+  cartão **Modo noturno** (Automático/Ligado/Desligado),
+  mostrando o estado real vindo da placa. Não há cartão nem
+  botões de display no painel: ligar/desligar a telinha é só
+  por voz/ação (`setDisplay`).
+
+## Versões provadas da build v1.6.0
+
+Build de referência (a que gerou o `.bin` v1.6.0 provado na
+placa): `arduino-cli` **1.6.1**, core **esp32:esp32 3.3.13**
+(não 4.x) e bibliotecas **Adafruit BME280 Library 2.3.0**,
+**Adafruit Unified Sensor 1.2.0**, **Adafruit SSD1306 2.5.18**,
+**Adafruit GFX Library 2.0.1**, **Adafruit BusIO 1.17.4**
+(dependência) e **PubSubClient 2.8**. FQBN:
+`esp32:esp32:esp32s3:USBMode=hwcdc,CDCOnBoot=cdc,FlashSize=16M,PSRAM=opi,PartitionScheme=app3M_fat9M_16MB`.
+O `build.sh` da raiz compila com `arduino-cli`, imprime as
+versões instaladas de core e bibliotecas e avisa em caixa alta
+quando compila com `secrets.h` real (binário com credenciais,
+nunca hospedar publicamente). Sem `secrets.h`, ele injeta um
+dummy só na cópia de build: binário genérico, sem segredo.
 
 ## MQTT com TLS
 
@@ -177,18 +194,32 @@ seção recolhível com a saúde da placa. Buraco no histórico
 significa placa offline naquele trecho — o painel não interpola
 valores.
 
-O painel **não é só leitura**: pelo botão no próprio painel e
-por voz com a Amora ele comanda o display
-(`display=on`/`display=off`) e o modo noturno
-(`night=auto`/`night=on`/`night=off`, botões no cartão
-**Display da estação**), a calibração do LDR (cartão
+O painel **não é só leitura**: pelos botões no próprio painel
+ele comanda o modo noturno
+(`night=auto`/`night=on`/`night=off`, botões
+Automático/Ligado/Desligado no cartão **Modo noturno**) e a
+calibração do LDR (cartão
 **Iluminação** com percentual, histórico, gráfico 0–100%, CSV
 e botões "Calibrar escuro"/"Calibrar claro") e a atualização
-OTA (`updateFirmware` com URL + SHA-256 + versão esperada) —
+OTA (`updateFirmware` com URL + SHA-256 + versão esperada).
+O display (`display=on`/`display=off`) não tem botões no
+painel: só por voz com a Amora, pela ação `setDisplay` —
 tudo publicado pelo servidor do painel em `esp32-clima/cmd`,
 sem retained, só para o dono/agente, com confirmação pelo
 estado republicado pela placa. O código do painel está em
 `app-painel/`.
+
+Backup do histórico: a ação `exportHistoryPage` (só dono/agente,
+somente leitura) exporta as duas camadas completas de forma
+paginada e com snapshot consistente (`meta` com contagens e
+tetos, depois minuto e horário até o cursor acabar), campos crus
+como gravados e lista branca estrita — nunca credencial, token
+ou configuração. Uma rotina semanal do Muse grava o backup fora
+do banco do painel como NDJSON + manifesto com SHA-256 e
+contagens conferidas. Os pontos brutos de calibração do LDR
+(`cal_dark`/`cal_light`) vivem só na NVS da placa e não são
+publicados no estado, portanto não entram no backup; o
+manifesto registra essa limitação e se a calibração está ativa.
 
 ## Atualização OTA
 

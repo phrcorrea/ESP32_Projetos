@@ -40,6 +40,7 @@ import {
   asc,
   desc,
   eq,
+  gt,
   gte,
   isNotNull,
   isNull,
@@ -1309,8 +1310,8 @@ async function performLightCommand(
 // brightness and the blue publish flash is silenced. Confirmation is
 // the night_mode / night_active in the state the board
 // force-publishes after applying the command. A retained state
-// without night_mode is pre-v1.6.0 firmware (the board on v1.5.0
-// today): the command is not sent and that is said honestly.
+// without night_mode is firmware before v1.6.0, which does not have
+// night mode: the command is not sent and that is said honestly.
 
 type NightMode = "auto" | "on" | "off";
 
@@ -1853,10 +1854,86 @@ async function loadDailyExtremes(
   });
 }
 
+// Paginated full-history export for backup outside the panel (Paulo,
+// 2027-01-01, audit follow-up lote 1). Strict whitelist, read-only,
+// owner-or-agent only: the two history layers raw as stored, plus a
+// meta snapshot. Never live_config (username/password), reader_state,
+// live_status, the raw sensor_state payload, the board IP, or any
+// credential/token/secret. No MQTT, no privileged handler — database
+// reads only.
+const exportHistoryResponse = z.discriminatedUnion("layer", [
+  z.object({
+    layer: z.literal("meta"),
+    exportedAt: z.string(),
+    minuteCount: z.number(),
+    hourlyCount: z.number(),
+    minuteMinReceivedAtMs: z.number().nullable(),
+    minuteMaxReceivedAtMs: z.number().nullable(),
+    hourlyMinHourStartMs: z.number().nullable(),
+    hourlyMaxHourStartMs: z.number().nullable(),
+    maxId: z.number().nullable(),
+    maxHourStart: z.number().nullable(),
+    lightCalibrated: z.boolean().nullable(),
+    retention: z.object({
+      minuteDays: z.literal(30),
+      hourlyYears: z.literal(3),
+      sampleIntervalMinutes: z.literal(1),
+    }),
+    calibration: z.object({
+      pointsAvailable: z.literal(false),
+      note: z.string(),
+    }),
+  }),
+  z.object({
+    layer: z.literal("minute"),
+    exportedAt: z.string(),
+    rows: z.array(
+      z.object({
+        id: z.number(),
+        sequence: z.number().nullable(),
+        epoch: z.number().nullable(),
+        temperature_c: z.number(),
+        humidity_pct: z.number(),
+        pressure_hpa: z.number(),
+        light_pct: z.number().nullable(),
+        sample_minute: z.number().nullable(),
+        received_at: z.number(),
+      }),
+    ),
+    nextCursor: z.number().nullable(),
+    totalCount: z.number(),
+  }),
+  z.object({
+    layer: z.literal("hourly"),
+    exportedAt: z.string(),
+    rows: z.array(
+      z.object({
+        hour_start: z.number(),
+        samples: z.number(),
+        temperature_sum: z.number(),
+        temperature_min: z.number(),
+        temperature_max: z.number(),
+        humidity_sum: z.number(),
+        humidity_min: z.number(),
+        humidity_max: z.number(),
+        pressure_sum: z.number(),
+        pressure_min: z.number(),
+        pressure_max: z.number(),
+        light_samples: z.number(),
+        light_sum: z.number().nullable(),
+        light_min: z.number().nullable(),
+        light_max: z.number().nullable(),
+      }),
+    ),
+    nextCursor: z.number().nullable(),
+    totalCount: z.number(),
+  }),
+]);
+
 export const Actions = {
   getClimateStatus: defineAction({
     description:
-      "Returns the last real reading from Paulo's ESP32-S3 + BME280 sensor (temperature °C, humidity %, pressure hPa, estimated altitude, online/offline, when it was received), board health when the firmware publishes it (RSSI, uptime, heap; from firmware v0.2.0 also chip temperature °C, last reset reason, MQTT/Wi-Fi reconnect and sensor error counters, Wi-Fi channel/IP and firmware version — null while the board is on v0.1.0, and owner-only), recent history for trends, the history buffer summary (minute samples retained 30 days, hourly aggregates retained 3 years), and whether live MQTT reading is configured and healthy. History is sampled once per minute in the background; use getHistory for 1h/12h/24h/7d windows (pannable into the past with endAtMs; 30d/1y/3y also accepted). When the stored reading is stale it first re-reads the sensor live, so the answer is never frozen just because the panel screen is closed. The reading's displayOn says whether the station's OLED display is on (firmware v1.2.0+; null on older firmware) — use setDisplay when Paulo asks to turn the display on or off, by voice or chat. From firmware v1.3.2+/v1.4.0 the reading also carries the OTA and honest-health fields (owner-only, null on older firmware): ota (idle/downloading/error) with otaProgress (0-100 while downloading) and otaError, health (healthy only with a fresh reading; ota while updating, stale when the measurement is over 60s old, time_unsynced, degraded), readingAgeS (the measurement's real age in seconds), and secretsSource (nvs = credentials stored on the board so a generic secretless .bin is safe to OTA; secrets_h = compiled in; none) — use updateFirmware to trigger an automatic OTA when Paulo asks for a firmware update, and poll this status to follow otaProgress and confirm the board returns on the new firmware version. From firmware v1.5.0 the reading also carries the ambient light from the LDR on GPIO4: lightPct (0-100%, one decimal), lightRaw (ADC 0-4095) and lightCalibrated — while lightCalibrated is false, lightPct is only the raw fraction of the ADC scale, so say it is uncalibrated and never present it as calibrated light; all three are null on older firmware. Use calibrateLight when Paulo asks to calibrate the light (dark/full light) or erase that calibration. From firmware v1.6.0 the reading also carries the automatic night mode (owner-only): nightMode (auto = enters on its own when the calibrated lightPct stays below 5% for 30s and leaves above 10% for 10s, never entering while the light is uncalibrated; on = forced; off = never) and nightActive (whether night mode is in effect right now — OLED at minimum brightness and the publish LED silenced); both are null on older firmware (the board on v1.5.0 does not have night mode yet). Use setNightMode when Paulo asks to change the night mode. Those are the only commands this Space sends. Values are stored and returned raw (full sensor resolution, so averages stay exact), but Paulo decided on 2026-12-30 that everything shown or spoken uses one decimal place only — round temperature, humidity, pressure, altitude, dew point and light percentage to one decimal when reporting them to him.",
+      "Returns the last real reading from Paulo's ESP32-S3 + BME280 sensor (temperature °C, humidity %, pressure hPa, estimated altitude, online/offline, when it was received), board health when the firmware publishes it (RSSI, uptime, heap; from firmware v0.2.0 also chip temperature °C, last reset reason, MQTT/Wi-Fi reconnect and sensor error counters, Wi-Fi channel/IP and firmware version — null while the board is on v0.1.0, and owner-only), recent history for trends, the history buffer summary (minute samples retained 30 days, hourly aggregates retained 3 years), and whether live MQTT reading is configured and healthy. History is sampled once per minute in the background; use getHistory for 1h/12h/24h/7d windows (pannable into the past with endAtMs; 30d/1y/3y also accepted). When the stored reading is stale it first re-reads the sensor live, so the answer is never frozen just because the panel screen is closed. The reading's displayOn says whether the station's OLED display is on (firmware v1.2.0+; null on older firmware) — use setDisplay when Paulo asks to turn the display on or off, by voice or chat. From firmware v1.3.2+/v1.4.0 the reading also carries the OTA and honest-health fields (owner-only, null on older firmware): ota (idle/downloading/error) with otaProgress (0-100 while downloading) and otaError, health (healthy only with a fresh reading; ota while updating, stale when the measurement is over 60s old, time_unsynced, degraded), readingAgeS (the measurement's real age in seconds), and secretsSource (nvs = credentials stored on the board so a generic secretless .bin is safe to OTA; secrets_h = compiled in; none) — use updateFirmware to trigger an automatic OTA when Paulo asks for a firmware update, and poll this status to follow otaProgress and confirm the board returns on the new firmware version. From firmware v1.5.0 the reading also carries the ambient light from the LDR on GPIO4: lightPct (0-100%, one decimal), lightRaw (ADC 0-4095) and lightCalibrated — while lightCalibrated is false, lightPct is only the raw fraction of the ADC scale, so say it is uncalibrated and never present it as calibrated light; all three are null on older firmware. Use calibrateLight when Paulo asks to calibrate the light (dark/full light) or erase that calibration. From firmware v1.6.0 the reading also carries the automatic night mode (owner-only): nightMode (auto = enters on its own when the calibrated lightPct stays below 5% for 30s and leaves above 10% for 10s, never entering while the light is uncalibrated; on = forced; off = never) and nightActive (whether night mode is in effect right now — OLED at minimum brightness and the publish LED silenced); both are null on older firmware (firmware before v1.6.0 does not have night mode). Use setNightMode when Paulo asks to change the night mode. Those are the only commands this Space sends. Values are stored and returned raw (full sensor resolution, so averages stay exact), but Paulo decided on 2026-12-30 that everything shown or spoken uses one decimal place only — round temperature, humidity, pressure, altitude, dew point and light percentage to one decimal when reporting them to him.",
     request: z.object({}),
     response: statusResponse,
     privileged: [privileged.readSensorState],
@@ -1976,7 +2053,7 @@ export const Actions = {
 
   setNightMode: defineAction({
     description:
-      "Sets the automatic night mode on Paulo's ESP32-S3 climate station (firmware v1.6.0+) — use this when Paulo asks, by voice or chat, to change the night mode (\"liga o modo noturno\", \"modo noturno automático\", \"desliga o modo noturno\"). mode=\"auto\" lets the board enter night mode on its own when the calibrated ambient light (lightPct) stays below 5% for 30s and leave above 10% for 10s (it never enters while the light is uncalibrated); mode=\"on\" forces night mode now; mode=\"off\" means it never enters. In night mode the OLED drops to minimum brightness and the blue publish LED flash is silenced. The mode persists in the board's NVS across reboots and OTA. Publishes night=auto / night=on / night=off to esp32-clima/cmd from the Space backend with the saved esp32-clima credential, never retained, and waits for the board to confirm through night_mode/night_active in its republished state. Returns ok/confirmed, the board's confirmed nightMode and nightActive (whether night mode is in effect right now), and a Portuguese message — relay it honestly: confirmed only when confirmed=true; unsupported-firmware means pre-v1.6.0 (the board on v1.5.0 does not have night mode yet) and the command was not sent; board-offline means not sent. Owner or Paulo's own agent only.",
+      "Sets the automatic night mode on Paulo's ESP32-S3 climate station (firmware v1.6.0+) — use this when Paulo asks, by voice or chat, to change the night mode (\"liga o modo noturno\", \"modo noturno automático\", \"desliga o modo noturno\"). mode=\"auto\" lets the board enter night mode on its own when the calibrated ambient light (lightPct) stays below 5% for 30s and leave above 10% for 10s (it never enters while the light is uncalibrated); mode=\"on\" forces night mode now; mode=\"off\" means it never enters. In night mode the OLED drops to minimum brightness and the blue publish LED flash is silenced. The mode persists in the board's NVS across reboots and OTA. Publishes night=auto / night=on / night=off to esp32-clima/cmd from the Space backend with the saved esp32-clima credential, never retained, and waits for the board to confirm through night_mode/night_active in its republished state. Returns ok/confirmed, the board's confirmed nightMode and nightActive (whether night mode is in effect right now), and a Portuguese message — relay it honestly: confirmed only when confirmed=true; unsupported-firmware means firmware before v1.6.0, which does not have night mode, and the command was not sent; board-offline means not sent. Owner or Paulo's own agent only.",
     request: z.object({ mode: z.enum(["auto", "on", "off"]) }),
     response: z.object({
       ok: z.boolean(),
@@ -2362,6 +2439,195 @@ export const Actions = {
         },
         extremes,
         daily,
+      };
+    },
+  }),
+
+  exportHistoryPage: defineAction({
+    description:
+      "Exports Paulo's full sensor history page by page for backup outside the panel — read-only, owner or Paulo's own agent only, and never containing secrets: it returns only the two history layers exactly as stored (raw values, timestamps in epoch ms) and never the saved esp32-clima credential (username/password), reader/live status, the raw sensor state payload, the board IP, or any token. Usage: call layer=\"meta\" first for exportedAt, minuteCount/hourlyCount, each layer's time range (minuteMinReceivedAtMs/minuteMaxReceivedAtMs, hourlyMinHourStartMs/hourlyMaxHourStartMs), maxId, maxHourStart, lightCalibrated, retention (minute samples 1/min retained 30 days; hourly aggregates retained 3 years) and the calibration note (the raw cal_dark/cal_light points live only in the board's NVS, namespace clima-ldr, and are not published in its state, so they cannot be exported — only lightCalibrated says whether a calibration exists); then page layer=\"minute\" with until=maxId and layer=\"hourly\" with until=maxHourStart, starting with no cursor (or cursor=0) and passing each response's nextCursor as the next cursor until nextCursor is null — until freezes the snapshot so rows recorded during the export are excluded. limit is 1..2000 rows per page (default 1000); totalCount counts the rows up to until (the whole layer when until is omitted), so a complete backup holds exactly totalCount rows per layer. Minute rows carry id, sequence, epoch, temperature_c, humidity_pct, pressure_hpa, light_pct (null before firmware v1.5.0), sample_minute and received_at (ms); hourly rows carry hour_start (ms), samples, the temperature/humidity/pressure sum/min/max and light_samples/light_sum/light_min/light_max (light sum/min/max null for hours recorded before the LDR). This action reads only the panel database — no MQTT, no command to the board, nothing written.",
+    request: z.object({
+      layer: z.enum(["meta", "minute", "hourly"]),
+      cursor: z.number().int().min(0).optional(),
+      until: z.number().int().min(0).optional(),
+      limit: z.number().int().min(1).max(2000).default(1000),
+    }),
+    response: exportHistoryResponse,
+    async handler(ctx, args): Promise<z.infer<typeof exportHistoryResponse>> {
+      requireOwnerOrAgent(ctx);
+      const db = ctx.db<typeof schema>();
+      const exportedAt = new Date().toISOString();
+
+      if (args.layer === "meta") {
+        const [minute] = await db
+          .select({
+            count: sql<number>`count(*)`,
+            maxId: sql<number | null>`max(${schema.readings.id})`,
+            minMs: sql<number | null>`min(${schema.readings.receivedAt})`,
+            maxMs: sql<number | null>`max(${schema.readings.receivedAt})`,
+          })
+          .from(schema.readings);
+        const [hourly] = await db
+          .select({
+            count: sql<number>`count(*)`,
+            minMs: sql<number | null>`min(${schema.hourlyAggregates.hourStart})`,
+            maxMs: sql<number | null>`max(${schema.hourlyAggregates.hourStart})`,
+          })
+          .from(schema.hourlyAggregates);
+        // Only lightCalibrated leaves the stored state — never the
+        // payload itself, diagnostics or IP.
+        const [saved] = await db
+          .select({ payload: schema.sensorState.payload })
+          .from(schema.sensorState)
+          .where(eq(schema.sensorState.id, 1));
+        let lightCalibrated: boolean | null = null;
+        if (saved) {
+          try {
+            const parsed = readingSchema.safeParse(JSON.parse(saved.payload));
+            if (parsed.success) lightCalibrated = parsed.data.lightCalibrated;
+          } catch {
+            lightCalibrated = null;
+          }
+        }
+        return {
+          layer: "meta",
+          exportedAt,
+          minuteCount: minute?.count ?? 0,
+          hourlyCount: hourly?.count ?? 0,
+          minuteMinReceivedAtMs: minute?.minMs ?? null,
+          minuteMaxReceivedAtMs: minute?.maxMs ?? null,
+          hourlyMinHourStartMs: hourly?.minMs ?? null,
+          hourlyMaxHourStartMs: hourly?.maxMs ?? null,
+          maxId: minute?.maxId ?? null,
+          maxHourStart: hourly?.maxMs ?? null,
+          lightCalibrated,
+          retention: {
+            minuteDays: 30,
+            hourlyYears: 3,
+            sampleIntervalMinutes: 1,
+          },
+          calibration: {
+            pointsAvailable: false,
+            note: "pontos brutos cal_dark/cal_light vivem só na NVS da placa (namespace clima-ldr) e não são publicados no estado",
+          },
+        };
+      }
+
+      if (args.layer === "minute") {
+        const cursor = args.cursor ?? 0;
+        const conditions = [gt(schema.readings.id, cursor)];
+        if (args.until !== undefined) {
+          conditions.push(lte(schema.readings.id, args.until));
+        }
+        // One extra row tells whether another page exists, so
+        // nextCursor is null exactly when the export is complete.
+        const fetched = await db
+          .select({
+            id: schema.readings.id,
+            sequence: schema.readings.sequence,
+            epoch: schema.readings.epoch,
+            temperature_c: schema.readings.temperatureC,
+            humidity_pct: schema.readings.humidityPct,
+            pressure_hpa: schema.readings.pressureHpa,
+            light_pct: schema.readings.lightPct,
+            sample_minute: schema.readings.sampleMinute,
+            received_at: schema.readings.receivedAt,
+          })
+          .from(schema.readings)
+          .where(and(...conditions))
+          .orderBy(asc(schema.readings.id))
+          .limit(args.limit + 1);
+        const hasMore = fetched.length > args.limit;
+        const page = hasMore ? fetched.slice(0, args.limit) : fetched;
+        const [total] = await db
+          .select({ count: sql<number>`count(*)` })
+          .from(schema.readings)
+          .where(
+            args.until !== undefined
+              ? lte(schema.readings.id, args.until)
+              : undefined,
+          );
+        return {
+          layer: "minute",
+          exportedAt,
+          rows: page.map((row) => ({
+            id: row.id,
+            sequence: row.sequence,
+            epoch: row.epoch,
+            temperature_c: row.temperature_c,
+            humidity_pct: row.humidity_pct,
+            pressure_hpa: row.pressure_hpa,
+            light_pct: row.light_pct,
+            sample_minute: row.sample_minute,
+            received_at: row.received_at.getTime(),
+          })),
+          nextCursor: hasMore ? (page[page.length - 1]?.id ?? null) : null,
+          totalCount: total?.count ?? 0,
+        };
+      }
+
+      const agg = schema.hourlyAggregates;
+      const cursor = args.cursor ?? 0;
+      const conditions = [gt(agg.hourStart, new Date(cursor))];
+      if (args.until !== undefined) {
+        conditions.push(lte(agg.hourStart, new Date(args.until)));
+      }
+      const fetched = await db
+        .select({
+          hour_start: agg.hourStart,
+          samples: agg.samples,
+          temperature_sum: agg.temperatureSum,
+          temperature_min: agg.temperatureMin,
+          temperature_max: agg.temperatureMax,
+          humidity_sum: agg.humiditySum,
+          humidity_min: agg.humidityMin,
+          humidity_max: agg.humidityMax,
+          pressure_sum: agg.pressureSum,
+          pressure_min: agg.pressureMin,
+          pressure_max: agg.pressureMax,
+          light_samples: agg.lightSamples,
+          light_sum: agg.lightSum,
+          light_min: agg.lightMin,
+          light_max: agg.lightMax,
+        })
+        .from(agg)
+        .where(and(...conditions))
+        .orderBy(asc(agg.hourStart))
+        .limit(args.limit + 1);
+      const hasMore = fetched.length > args.limit;
+      const page = hasMore ? fetched.slice(0, args.limit) : fetched;
+      const [total] = await db
+        .select({ count: sql<number>`count(*)` })
+        .from(agg)
+        .where(
+          args.until !== undefined
+            ? lte(agg.hourStart, new Date(args.until))
+            : undefined,
+        );
+      return {
+        layer: "hourly",
+        exportedAt,
+        rows: page.map((row) => ({
+          hour_start: row.hour_start.getTime(),
+          samples: row.samples,
+          temperature_sum: row.temperature_sum,
+          temperature_min: row.temperature_min,
+          temperature_max: row.temperature_max,
+          humidity_sum: row.humidity_sum,
+          humidity_min: row.humidity_min,
+          humidity_max: row.humidity_max,
+          pressure_sum: row.pressure_sum,
+          pressure_min: row.pressure_min,
+          pressure_max: row.pressure_max,
+          light_samples: row.light_samples,
+          light_sum: row.light_sum,
+          light_min: row.light_min,
+          light_max: row.light_max,
+        })),
+        nextCursor: hasMore
+          ? (page[page.length - 1]?.hour_start.getTime() ?? null)
+          : null,
+        totalCount: total?.count ?? 0,
       };
     },
   }),

@@ -1,22 +1,23 @@
 // Painel do Clima ESP32 — acompanhamento das leituras do BME280.
 //
 // O backend assina esp32-clima/state + availability no MQTTY com a
-// credencial que o Paulo cola aqui (fica só no servidor) e, a pedido
-// dele em 2026-12-30, também comanda o display OLED da estação
-// (display=on/off, confirmado pelo display_on do estado) — o mesmo
-// controle que ele pede por voz à Amora, aqui em botões. Com a
+// credencial que o Paulo cola aqui (fica só no servidor). Com a
 // v1.5.0 que entrou via OTA (2027-01-01), a placa publica também a
 // iluminação ambiente do LDR (light_pct/light_calibrated): cartão
 // discreto com o percentual e o selo "sem calibração" enquanto a
 // calibração de dois pontos não é válida, botões de calibrar
-// escuro/claro (e apagar) pelo mesmo caminho do display, e a série
+// escuro/claro (e apagar) pelo mesmo caminho de comando, e a série
 // de iluminação no histórico/gráfico/CSV com eixo fixo 0–100%.
 // Modo noturno (firmware v1.6.0, pedido do Paulo em 2027-01-01):
-// seção no cartão do display com Automático/Ligado/Desligado
-// (night=auto/on/off pelo mesmo caminho), modo real e ativo/inativo
-// vindos da placa (night_mode/night_active); enquanto ela estiver na
-// v1.5.0, sem esses campos, a seção diz que aguarda a v1.6.0 e os
-// botões ficam desabilitados — nunca um estado fingido.
+// cartão próprio, em destaque, com Automático/Ligado/Desligado
+// (night=auto/on/off), modo real e ativo/inativo vindos da placa
+// (night_mode/night_active). Em 2027-01-01 o Paulo pediu para
+// simplificar: saíram os botões Ligar/Desligar e o status do display
+// da estação (o modo noturno substitui essa função no painel) e o
+// modo noturno ficou como único controle do cartão. Enquanto a
+// placa estiver na v1.5.0, sem esses campos, o cartão diz que
+// aguarda a v1.6.0 e os botões ficam desabilitados — nunca um
+// estado fingido.
 // Esta tela pede uma nova leitura no ritmo que o servidor devolve
 // (next_retry_ms) e mostra honestamente quando ainda não há leitura,
 // quando a placa está offline ou quando o sensor não respondeu.
@@ -63,8 +64,6 @@ import {
   Gauge,
   KeyRound,
   Minus,
-  Monitor,
-  MonitorOff,
   Moon,
   Sun,
   Mountain,
@@ -1243,31 +1242,8 @@ export function App() {
     if (!refreshRef.current.isPending) refreshRef.current.mutate(force);
   };
 
-  // Display da estação: o botão manda o comando e espera a placa
-  // confirmar pelo display_on do estado — sem otimismo, o estado
-  // mostrado é sempre o que a placa publicou.
-  const [displayNotice, setDisplayNotice] = useState<string | null>(null);
-  const [displayTarget, setDisplayTarget] = useState<boolean | null>(null);
-  const setDisplay = useMutation({
-    mutationFn: (on: boolean) => api.setDisplay({ on }),
-    onMutate: (on) => {
-      setDisplayTarget(on);
-      setDisplayNotice(null);
-    },
-    onSuccess: (result) => setDisplayNotice(result.message),
-    onError: (error) =>
-      setDisplayNotice(
-        error instanceof Error
-          ? error.message
-          : "O comando do display falhou antes de responder.",
-      ),
-    onSettled: () => {
-      setDisplayTarget(null);
-      void queryClient.invalidateQueries({ queryKey: ["climate-status"] });
-    },
-  });
-  // Calibração da iluminação (LDR, firmware v1.5.0): mesmo caminho
-  // do display — o botão manda o comando e espera a placa confirmar
+  // Calibração da iluminação (LDR, firmware v1.5.0): o botão manda
+  // o comando e espera a placa confirmar
   // pelo light_pct/light_calibrated do estado republicado, sem
   // otimismo. Apagar a calibração pede confirmação em dois toques.
   const [lightNotice, setLightNotice] = useState<string | null>(null);
@@ -1297,8 +1273,8 @@ export function App() {
     },
   });
 
-  // Modo noturno (firmware v1.6.0): mesmo caminho do display — o
-  // botão manda night=auto/on/off e espera a placa confirmar pelo
+  // Modo noturno (firmware v1.6.0): o botão manda
+  // night=auto/on/off e espera a placa confirmar pelo
   // night_mode/night_active do estado republicado, sem otimismo.
   const [nightNotice, setNightNotice] = useState<string | null>(null);
   const [nightTarget, setNightTarget] = useState<
@@ -1915,7 +1891,7 @@ export function App() {
                 OTA em 2027-01-01): percentual atual com selo honesto —
                 sem calibração válida o número é só a fração bruta do
                 sensor, e o cartão diz isso. Botões de calibração só
-                para o dono, mesmo caminho do display. */}
+                para o dono, pelo mesmo caminho de comando. */}
             {configured && reading && (
               <section className="mt-5 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
                 <div className="flex items-center justify-between gap-3">
@@ -2305,181 +2281,108 @@ export function App() {
               </section>
             )}
 
-            {/* Display OLED da estação (Paulo, 2026-12-30): mesmo
-                controle do pedido por voz, aqui em botões, logo acima
-                da Saúde da placa (pedido do Paulo, 2026-12-30). O estado
-                mostrado é o display_on que a placa publica; sem ele
-                (firmware anterior à v1.2.0), estado desconhecido. */}
+            {/* Modo noturno (firmware v1.6.0, Paulo 2027-01-01): único
+                controle deste cartão, em destaque. Os botões
+                Ligar/Desligar e o status do display da estação saíram
+                a pedido do Paulo — o modo noturno substitui essa
+                função no painel. O modo mostrado é o night_mode real
+                da placa, com ativo/inativo (night_active); sem esses
+                campos (placa na v1.5.0), diz que aguarda a v1.6.0 e
+                desabilita os botões. */}
             {configured && isOwner && (
               <section className="mt-5 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5">
                 <div className="flex items-center justify-between gap-3">
-                  <h2 className="flex items-center gap-2 text-sm font-semibold uppercase tracking-wide text-[var(--dim)]">
-                    {reading?.displayOn === false ? (
-                      <MonitorOff size={16} aria-hidden />
-                    ) : (
-                      <Monitor size={16} aria-hidden className="text-[var(--accent)]" />
-                    )}
-                    Display da estação
+                  <h2 className="flex items-center gap-2.5 text-base font-bold">
+                    <span
+                      className={`flex h-9 w-9 items-center justify-center rounded-full ${
+                        reading?.nightActive
+                          ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                          : "bg-[var(--surface-2)] text-[var(--accent)]"
+                      }`}
+                    >
+                      <Moon size={18} aria-hidden />
+                    </span>
+                    Modo noturno
                   </h2>
                   <span
-                    className="text-sm font-semibold"
-                    style={{
-                      color:
-                        reading?.displayOn === true
-                          ? "var(--ok)"
-                          : "var(--dim)",
-                    }}
+                    className={`rounded-full px-3 py-1.5 text-sm font-semibold ${
+                      reading?.nightActive
+                        ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                        : "bg-[var(--surface-2)] text-[var(--dim)]"
+                    }`}
                   >
-                    {setDisplay.isPending
-                      ? displayTarget
-                        ? "Ligando…"
-                        : "Desligando…"
-                      : reading?.displayOn === true
-                        ? "Ligado"
-                        : reading?.displayOn === false
-                          ? "Desligado"
-                          : "Estado desconhecido"}
+                    {setNightMode.isPending
+                      ? "Aplicando…"
+                      : !reading
+                        ? "Sem leitura"
+                        : reading.nightMode === null
+                          ? "Aguardando v1.6.0"
+                          : `${
+                              reading.nightMode === "auto"
+                                ? "Automático"
+                                : reading.nightMode === "on"
+                                  ? "Ligado"
+                                  : "Desligado"
+                            }${
+                              reading.nightActive === true
+                                ? " · ativo agora"
+                                : reading.nightActive === false
+                                  ? " · inativo"
+                                  : ""
+                            }`}
                   </span>
                 </div>
-                <div className="mt-4 grid grid-cols-2 gap-3" role="group" aria-label="Ligar ou desligar o display da estação">
-                  <button
-                    type="button"
-                    aria-pressed={reading?.displayOn === true}
-                    disabled={setDisplay.isPending}
-                    onClick={() => setDisplay.mutate(true)}
-                    className={`flex items-center justify-center gap-2 rounded-xl px-4 py-3 font-bold disabled:opacity-60 ${
-                      reading?.displayOn === true
-                        ? "bg-[var(--accent)] text-[var(--on-accent)]"
-                        : "border border-[var(--border)] bg-[var(--surface-2)]"
-                    }`}
-                  >
-                    <Monitor size={17} aria-hidden />
-                    {setDisplay.isPending && displayTarget === true
-                      ? "Ligando…"
-                      : "Ligar"}
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={reading?.displayOn === false}
-                    disabled={setDisplay.isPending}
-                    onClick={() => setDisplay.mutate(false)}
-                    className={`flex items-center justify-center gap-2 rounded-xl px-4 py-3 font-bold disabled:opacity-60 ${
-                      reading?.displayOn === false
-                        ? "bg-[var(--accent)] text-[var(--on-accent)]"
-                        : "border border-[var(--border)] bg-[var(--surface-2)]"
-                    }`}
-                  >
-                    <MonitorOff size={17} aria-hidden />
-                    {setDisplay.isPending && displayTarget === false
-                      ? "Desligando…"
-                      : "Desligar"}
-                  </button>
+                <div
+                  className="mt-4 grid grid-cols-3 gap-2"
+                  role="group"
+                  aria-label="Modo noturno da estação: automático, ligado ou desligado"
+                >
+                  {(
+                    [
+                      ["auto", "Automático"],
+                      ["on", "Ligado"],
+                      ["off", "Desligado"],
+                    ] as const
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      aria-pressed={reading?.nightMode === mode}
+                      disabled={
+                        setNightMode.isPending ||
+                        !reading ||
+                        reading.nightMode === null
+                      }
+                      onClick={() => setNightMode.mutate(mode)}
+                      className={`flex items-center justify-center rounded-xl px-2 py-3.5 text-sm font-bold disabled:opacity-60 ${
+                        reading?.nightMode === mode
+                          ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                          : "border border-[var(--border)] bg-[var(--surface-2)]"
+                      }`}
+                    >
+                      {setNightMode.isPending && nightTarget === mode
+                        ? "Aplicando…"
+                        : label}
+                    </button>
+                  ))}
                 </div>
-                {displayNotice && (
+                {nightNotice && (
                   <p role="status" className="mt-3 text-sm leading-relaxed">
-                    {displayNotice}
+                    {nightNotice}
                   </p>
                 )}
-                <p className="mt-3 text-xs text-[var(--dim)]">
-                  {reading && reading.displayOn === null
-                    ? "A placa ainda não informa o estado do display — isso vem com o firmware v1.2.0. "
-                    : ""}
-                  Também dá para pedir por voz: “desliga o display”.
+                <p className="mt-3 text-xs leading-relaxed text-[var(--dim)]">
+                  {!reading
+                    ? "Ainda sem leitura da placa para saber o modo noturno dela. "
+                    : reading.nightMode === null
+                      ? `A placa${reading.firmware ? ` está na v${reading.firmware} e` : ""} ainda não informa o modo noturno — aguardando firmware v1.6.0. Os botões liberam quando ela voltar nessa versão. `
+                      : ""}
+                  No automático, entra sozinho quando a iluminação
+                  calibrada fica abaixo de 5% por 30 s e sai acima de
+                  10% por 10 s. No noturno, o OLED fica no brilho
+                  mínimo e o LED de publicação apaga. Também dá para
+                  pedir por voz: “liga o modo noturno”.
                 </p>
-
-                {/* Modo noturno (firmware v1.6.0, Paulo 2027-01-01):
-                    Automático/Ligado/Desligado pelo mesmo caminho do
-                    display, destacando o modo real da placa
-                    (night_mode) e se está ativo agora (night_active).
-                    Sem esses campos (placa na v1.5.0), diz que aguarda
-                    a v1.6.0 e desabilita os botões. */}
-                <div className="mt-5 border-t border-[var(--border)] pt-4">
-                  <div className="flex items-center justify-between gap-3">
-                    <h3 className="flex items-center gap-2 text-sm font-semibold uppercase tracking-wide text-[var(--dim)]">
-                      <Moon
-                        size={16}
-                        aria-hidden
-                        className={
-                          reading?.nightActive
-                            ? "text-[var(--accent)]"
-                            : undefined
-                        }
-                      />
-                      Modo noturno
-                    </h3>
-                    <span
-                      className="text-right text-sm font-semibold"
-                      style={{
-                        color: reading?.nightActive
-                          ? "var(--accent)"
-                          : "var(--dim)",
-                      }}
-                    >
-                      {setNightMode.isPending
-                        ? "Aplicando…"
-                        : !reading || reading.nightMode === null
-                          ? "Aguardando firmware v1.6.0"
-                          : reading.nightActive === true
-                            ? "Noturno ativo agora"
-                            : reading.nightActive === false
-                              ? "Noturno inativo"
-                              : "Ativo agora: desconhecido"}
-                    </span>
-                  </div>
-                  <div
-                    className="mt-4 grid grid-cols-3 gap-2"
-                    role="group"
-                    aria-label="Modo noturno da estação: automático, ligado ou desligado"
-                  >
-                    {(
-                      [
-                        ["auto", "Automático"],
-                        ["on", "Ligado"],
-                        ["off", "Desligado"],
-                      ] as const
-                    ).map(([mode, label]) => (
-                      <button
-                        key={mode}
-                        type="button"
-                        aria-pressed={reading?.nightMode === mode}
-                        disabled={
-                          setNightMode.isPending ||
-                          !reading ||
-                          reading.nightMode === null
-                        }
-                        onClick={() => setNightMode.mutate(mode)}
-                        className={`flex items-center justify-center rounded-xl px-2 py-3 text-sm font-bold disabled:opacity-60 ${
-                          reading?.nightMode === mode
-                            ? "bg-[var(--accent)] text-[var(--on-accent)]"
-                            : "border border-[var(--border)] bg-[var(--surface-2)]"
-                        }`}
-                      >
-                        {setNightMode.isPending && nightTarget === mode
-                          ? "Aplicando…"
-                          : label}
-                      </button>
-                    ))}
-                  </div>
-                  {nightNotice && (
-                    <p role="status" className="mt-3 text-sm leading-relaxed">
-                      {nightNotice}
-                    </p>
-                  )}
-                  <p className="mt-3 text-xs leading-relaxed text-[var(--dim)]">
-                    {!reading
-                      ? "Ainda sem leitura da placa para saber o modo noturno dela. "
-                      : reading.nightMode === null
-                        ? `A placa${reading.firmware ? ` está na v${reading.firmware} e` : ""} ainda não informa o modo noturno — aguardando firmware v1.6.0. Os botões liberam quando ela voltar nessa versão. `
-                        : ""}
-                    No automático, a estação entra sozinha no noturno
-                    quando a iluminação calibrada fica abaixo de 5% por
-                    30 s (OLED no brilho mínimo e LED de publicação
-                    apagado) e sai acima de 10% por 10 s; sem calibração
-                    da luz, o automático não entra. Ligado força agora;
-                    Desligado nunca entra. Também dá para pedir por voz:
-                    “liga o modo noturno”.
-                  </p>
-                </div>
               </section>
             )}
 

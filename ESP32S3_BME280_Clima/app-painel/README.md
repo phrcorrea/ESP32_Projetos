@@ -19,12 +19,21 @@ estação ESP32-S3 + BME280 + LDR descrita no `../README.md`.
   da pressão, série de iluminação 0–100% e exportação CSV.
   Buraco no histórico é placa offline — sem interpolação.
 - Comanda a estação (só dono/agente, sem retained, confirmação
-  pelo estado republicado): display ligado/desligado, modo noturno
-  automático/ligado/desligado (botões no cartão Display da
-  estação, ação `setnightmode`), calibração do LDR
-  (escuro/claro/apagar) e atualização OTA
+  pelo estado republicado): modo noturno
+  automático/ligado/desligado (botões Automático/Ligado/Desligado
+  no cartão **Modo noturno**, ação `setNightMode`), calibração
+  do LDR (escuro/claro/apagar) e atualização OTA
   (`updateFirmware` com URL HTTPS + SHA-256 + versão esperada,
-  allowlist de hosts).
+  allowlist de hosts). O display liga/desliga só por voz/ação
+  (`setDisplay`), sem botões no painel.
+- Backup do histórico: ação `exportHistoryPage` (só dono/agente,
+  somente leitura) exporta o histórico completo de forma
+  paginada — `meta`, camada de minuto e camada horária, campos
+  crus como gravados e lista branca estrita, sem credencial nem
+  segredo. Uma rotina semanal grava o backup fora do banco do
+  painel (NDJSON + manifesto com SHA-256). Os pontos brutos de
+  calibração do LDR vivem só na NVS da placa e não são
+  exportados; o manifesto registra isso.
 - Saúde da placa recolhível: firmware, `health`, estado do OTA,
   fonte dos segredos, heap, RSSI, reconexões e erros.
 

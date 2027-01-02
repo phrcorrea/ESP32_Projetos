@@ -15,7 +15,7 @@ MQTTY (https://mqtty.com) — tópicos esp32-clima/state|availability|cmd
    ▲
 Painel do Clima ESP32 (Espaço no Muse, código em app-painel/)
    lê o estado, grava histórico 1/min (30 dias) + agregados/hora (3 anos),
-   comanda display, modo noturno, calibração do LDR e OTA — só dono/agente
+   comanda modo noturno, calibração do LDR e OTA (botões) e display só por voz/ação — só dono/agente
 ```
 
 ## Credenciais (nunca pela conversa)
@@ -44,17 +44,30 @@ Painel do Clima ESP32 (Espaço no Muse, código em app-painel/)
   `light=cal_dark|cal_light|cal_reset`, `night=auto|on|off`,
   `ota=<url-https>|<sha256-hex-64>`.
 - Pelo painel (ações declaradas, só dono/agente): leitura do estado,
-  histórico, `setDisplay`, `setnightmode` (auto/on/off),
-  `calibrateLight` (dark/light/reset) e
+  histórico, `setDisplay`, `setNightMode` (auto/on/off),
+  `calibrateLight` (dark/light/reset),
   `updateFirmware(url, sha256, expectedVersion)` com allowlist de
-  hosts e confirmação pela versão republicada após o reboot.
+  hosts e confirmação pela versão republicada após o reboot, e
+  `exportHistoryPage` para backup completo paginado do histórico
+  (meta/minuto/horário, campos crus, lista branca sem segredos;
+  rotina semanal grava NDJSON + manifesto com SHA-256 fora do
+  banco do painel).
 - Modo noturno (v1.6.0): `night=auto` padrão, persistido na NVS;
   entra com luz calibrada <5% por 30 s (OLED no brilho mínimo,
   LED azul apagado), sai >10% por 10 s. Sem calibração, o auto
-  não entra. Botões no cartão Display da estação.
+  não entra. Botões Automático/Ligado/Desligado no cartão
+  **Modo noturno** do painel; não há cartão nem botões de
+  display — ligar/desligar a telinha é só pela ação
+  `setDisplay` (voz/chat).
 - Calibração do LDR: escuro total → `cal_dark`; luz total →
   `cal_light`; conferir `light_calibrated: true`, ~0% e ~100%.
   Percentual relativo ao ambiente, não é lux.
+- Build provado da v1.6.0: `arduino-cli` 1.6.1, core esp32
+  3.3.13 (não 4.x), Adafruit BME280 Library 2.3.0, Adafruit
+  Unified Sensor 1.2.0, Adafruit SSD1306 2.5.18, Adafruit GFX
+  Library 2.0.1, Adafruit BusIO 1.17.4, PubSubClient 2.8. O
+  `build.sh` da raiz imprime essas versões e avisa em caixa
+  alta se compilar com `secrets.h` real.
 - OTA: compilar genérico (sem `secrets.h`), hospedar o `.bin` em
   HTTPS, calcular SHA-256 e comandar. A placa só grava se o hash
   conferir; download chunked sem Content-Length é aceito desde a

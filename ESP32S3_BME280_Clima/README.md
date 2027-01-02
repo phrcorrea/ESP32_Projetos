@@ -5,8 +5,9 @@ pressão barométrica e iluminação ambiente e publica tudo via
 MQTT com TLS. Um painel web (Espaço **Painel do Clima ESP32** no
 Muse) mostra a leitura atual, guarda o histórico (1 medição por
 minuto por 30 dias e agregados por hora por 3 anos) e comanda a
-estação: display, calibração da luz, modo noturno e atualização
-de firmware pelo ar (OTA).
+estação: modo noturno, calibração da luz e atualização de
+firmware pelo ar (OTA). O display liga/desliga só por voz/ação
+(`setDisplay`), sem botões no painel.
 
 A placa sempre conecta **para fora**: nenhuma porta precisa ser
 aberta no roteador e nenhum dado fica exposto na rede local.
@@ -29,9 +30,12 @@ Wi-Fi/MQTT no topo.*
 2. **Crie a conta no broker**: [MQTTY](https://mqtty.com) e uma
    credencial do projeto limitada ao prefixo `esp32-clima`.
 3. **Compile e grave** (primeira vez, via USB):
-   - Arduino IDE com as bibliotecas **Adafruit BME280 Library**,
-     **Adafruit Unified Sensor**, **Adafruit SSD1306**,
-     **Adafruit GFX Library** e **PubSubClient**.
+   - Arduino IDE (ou `arduino-cli` 1.6.1, ver `build.sh`) com o
+     core **esp32 3.3.13** e as bibliotecas nas versões provadas
+     da v1.6.0: **Adafruit BME280 Library 2.3.0**,
+     **Adafruit Unified Sensor 1.2.0**, **Adafruit SSD1306
+     2.5.18**, **Adafruit GFX Library 2.0.1**,
+     **Adafruit BusIO 1.17.4** e **PubSubClient 2.8**.
    - Copie `ESP32S3_BME280_MQTT/secrets.example.h` para
      `secrets.h`, preencha Wi-Fi e credencial MQTT e **apague a
      linha `#define SECRETS_ARE_DUMMY 1`**. Na primeira boot as
@@ -50,13 +54,14 @@ Wi-Fi/MQTT no topo.*
    retained). Confira ~0% apagado e ~100% aceso. O percentual é
    relativo ao ambiente, não é lux.
 5. **Use o painel**: leitura atual, gráfico do histórico,
-   cartão **Iluminação**, cartão **Display da estação** (ligar/
-   desligar a telinha e modo noturno) e saúde da placa.
+   cartão **Iluminação**, cartão **Modo noturno** e saúde da
+   placa. Ligar/desligar a telinha é só por voz/ação
+   (`setDisplay`), sem botões no painel.
 
 **Modo noturno automático (v1.6.0):** com a luz calibrada abaixo
 de 5% por 30 s, o OLED vai ao brilho mínimo e o LED azul de
 publicação apaga; acima de 10% por 10 s, volta ao normal.
-Botões Automático/Ligado/Desligado no cartão Display da estação
+Botões Automático/Ligado/Desligado no cartão **Modo noturno**
 (comando `night=auto|on|off`, guardado na placa).
 
 ## Lista de materiais (BOM)
@@ -107,12 +112,14 @@ VCC/GND/SCL/SDA/CSB/SDO legíveis.*
 
 GPIO4 é ADC1 e convive com o Wi-Fi; ADC2 (ex.: GPIO13) conflita
 com o rádio. Pressão perto de 920–935 hPa é normal em São Paulo
-(altitude); a altitude exibida é estimativa a partir da pressão.
+(altitude); a altitude publicada no estado/painel é estimativa
+a partir da pressão — ela não aparece no OLED.
 
 ## Estrutura do repositório
 
 ```text
 ESP32S3_BME280_MQTT/   firmware v1.6.0 (.ino, config.h, secrets.example.h)
+build.sh               compila com arduino-cli (versões fixadas, sem segredos)
 app-painel/            código-fonte do Painel do Clima (Espaço no Muse)
 docs/detalhes-tecnicos.md  MQTT, comandos, OTA, NVS, segurança, LED
 docs/img/              diagrama, foto da montagem, captura do painel, simulação do OLED

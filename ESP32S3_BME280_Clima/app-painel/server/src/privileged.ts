@@ -1396,7 +1396,7 @@ async function sendNightCommand(args: {
     confirmWaitMs: NIGHT_CONFIRM_WAIT_MS,
     precheck: (statePayload) => {
       // A retained state without night_mode is firmware before
-      // v1.6.0 (the board on v1.5.0 today): it would ignore the
+      // v1.6.0, which does not have night mode: it would ignore the
       // command, so do not publish and say exactly that.
       if (statePayload !== null && nightModeFromPayload(statePayload) === null) {
         const firmware = stateField(statePayload, "firmware");
