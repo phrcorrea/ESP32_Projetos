@@ -1,4 +1,4 @@
-# Estação de clima ESP32-S3 + BME280 + LDR — v1.6.0
+# Estação de clima ESP32-S3 + BME280 + LDR — v1.7.0
 
 Estação de clima doméstica: uma ESP32-S3 lê temperatura, umidade,
 pressão barométrica e iluminação ambiente e publica tudo via
@@ -32,7 +32,7 @@ Wi-Fi/MQTT no topo.*
 3. **Compile e grave** (primeira vez, via USB):
    - Arduino IDE (ou `arduino-cli` 1.6.1, ver `build.sh`) com o
      core **esp32 3.3.13** e as bibliotecas nas versões provadas
-     da v1.6.0: **Adafruit BME280 Library 2.3.0**,
+     da v1.7.0: **Adafruit BME280 Library 2.3.0**,
      **Adafruit Unified Sensor 1.2.0**, **Adafruit SSD1306
      2.5.18**, **Adafruit GFX Library 2.0.1**,
      **Adafruit BusIO 1.17.4** e **PubSubClient 2.8**.
@@ -63,6 +63,15 @@ de 5% por 30 s, o OLED vai ao brilho mínimo e o LED azul de
 publicação apaga; acima de 10% por 10 s, volta ao normal.
 Botões Automático/Ligado/Desligado no cartão **Modo noturno**
 (comando `night=auto|on|off`, guardado na placa).
+
+**Confiabilidade (v1.7.0):** watchdog de aplicação monitorando o
+progresso das tarefas (loop, MQTT e display, com prazos por fase
+e o TWDT do core como rede de segurança) e reconexões Wi-Fi/MQTT
+com espera progressiva e jitter — queda longa de rede ou do
+broker não reinicia a placa nem martela reconexões; ela volta
+sozinha quando o serviço retorna. O estado publica os campos
+`wdt_*` e os contadores de tentativas. Detalhes em
+[`docs/detalhes-tecnicos.md`](docs/detalhes-tecnicos.md).
 
 **Não compartilhe este Espaço.** O histórico (`getHistory`,
 `exportHistoryPage`), os diagnósticos da placa e o disparo de
@@ -134,7 +143,7 @@ a partir da pressão — ela não aparece no OLED.
 ## Estrutura do repositório
 
 ```text
-ESP32S3_BME280_MQTT/   firmware v1.6.0 (.ino, config.h, secrets.example.h)
+ESP32S3_BME280_MQTT/   firmware v1.7.0 (.ino, config.h, secrets.example.h)
 build.sh               compila com arduino-cli (versões fixadas, sem segredos)
 app-painel/            código-fonte do Painel do Clima (Espaço no Muse)
 docs/detalhes-tecnicos.md  MQTT, comandos, OTA, NVS, segurança, LED

@@ -1,4 +1,4 @@
-# Detalhes técnicos — estação de clima ESP32-S3 (v1.6.0)
+# Detalhes técnicos — estação de clima ESP32-S3 (v1.7.0)
 
 Detalhes internos para quem vai desenvolver, operar ou contribuir.
 Para montar e usar, comece pelo [`../README.md`](../README.md).
@@ -80,9 +80,9 @@ OTA e ao reset de credenciais), **padrão `auto`**.
   botões de display no painel: ligar/desligar a telinha é só
   por voz/ação (`setDisplay`).
 
-## Versões provadas da build v1.6.0
+## Versões provadas da build v1.7.0
 
-Build de referência (a que gerou o `.bin` v1.6.0 provado na
+Build de referência (a que gerou o `.bin` v1.7.0 provado na
 placa): `arduino-cli` **1.6.1**, core **esp32:esp32 3.3.13**
 (não 4.x) e bibliotecas **Adafruit BME280 Library 2.3.0**,
 **Adafruit Unified Sensor 1.2.0**, **Adafruit SSD1306 2.5.18**,
@@ -131,11 +131,14 @@ Exemplo do JSON publicado em `esp32-clima/state`:
   "heap_free": 201000, "chip_temp_c": 36.9, "reset_reason": "poweron",
   "mqtt_reconnects": 0, "wifi_reconnects": 0, "sensor_errors": 0,
   "wifi_channel": 1, "ip": "192.168.0.10",
-  "firmware": "1.6.0", "time_valid": true, "health": "healthy",
+  "firmware": "1.7.0", "time_valid": true, "health": "healthy",
   "reading_age_s": 2, "display_on": true,
   "night_mode": "auto", "night_active": false,
   "secrets_source": "nvs",
   "light_raw": 2047, "light_pct": 62.5, "light_calibrated": true,
+  "wifi_attempts": 1, "mqtt_attempts": 1, "publish_failures": 0,
+  "wdt_armed": true, "wdt_restarts": 0, "wdt_last_cause": "none",
+  "wdt_last_age_s": 0, "wdt_degraded": false,
   "ota": "idle"
 }
 ```
@@ -167,6 +170,37 @@ do LDR"). No OLED, o percentual aparece discreto no topo
 grandes aprovadas. Os campos `night_mode` e `night_active`
 trazem o modo noturno (ver "Modo noturno automático").
 A exibição (OLED e painel) usa **uma casa decimal** em temperatura, umidade e pressão, compatível com a precisão real do BME280 (±0,5 °C, ±3 %UR, ±1,0 hPa). O JSON publicado mantém a resolução completa para não degradar médias e histórico.
+
+## Watchdog e reconexões (v1.7.0)
+
+Uma tarefa supervisora (`wdtTask`) monitora o heartbeat de
+progresso de `loopTask`, `mqttTask` e `displayTask`, com prazo
+por fase (loop/MQTT/display 30 s; MQTT conectando 120 s; OTA
+60 s sem progresso, com teto absoluto de 360 s) e se inscreve
+no TWDT do core como rede de segurança. O princípio é monitorar
+progresso de ciclo, nunca sucesso de rede: ficar sem Wi-Fi, sem
+NTP ou sem broker por horas não reinicia a placa. Se uma tarefa
+travar além do prazo, a causa e a idade vão para a RTC e para o
+JSON (`wdt_armed`, `wdt_restarts` desde o último power-on,
+`wdt_last_cause`, `wdt_last_age_s`, `wdt_degraded`); após 4
+restarts consecutivos do supervisor, os prazos não-OTA
+multiplicam por 4 até 15 min estáveis.
+
+Reconexões usam espera progressiva com jitter de ±20%, sem
+delay longo e sem desgaste de NVS: Wi-Fi 15→30 s, MQTT
+5→10→20→40→60 s (autenticação recusada salta direto ao teto) e
+publish falho 2→4→8→10 s. A escada só zera após 60 s de
+conexão estável, então flap de rede não vira martelada;
+pré-requisito ausente (sem Wi-Fi ou sem relógio) não conta como
+falha. Sucesso MQTT exige connect + subscribe do comando +
+publish do `online`, nessa ordem e checando os retornos.
+Contadores honestos no estado: `wifi_attempts`, `mqtt_attempts`,
+`publish_failures`, além de `wifi_reconnects`/`mqtt_reconnects`
+só após sucesso completo. Limitação conhecida:
+`setSocketTimeout(4)` pode barrar um broker legítimo com
+CONNACK acima de 4 s após o TLS (trade-off contra o TWDT de
+5 s) — se o MQTT não conectar com Wi-Fi bom, é o primeiro
+suspeito (log `estado=-4`).
 
 ## LED de diagnóstico
 
@@ -417,7 +451,7 @@ segredos do binário:
 2. LED: vermelho → verde duas vezes → flash azul a cada 10 s.
 3. Serial mostra Wi-Fi, NTP e `[MQTT] conectado`.
 4. O estado retido aparece no MQTTY e no Painel do Clima, com
-   `"firmware": "1.6.0"` e `"secrets_source": "nvs"` (na boot da
+   `"firmware": "1.7.0"` e `"secrets_source": "nvs"` (na boot da
    migração, `"secrets_h"`; na seguinte, `"nvs"`).
 5. Desligar o Wi-Fi faz o LED voltar ao vermelho; religar repete
    o verde duas vezes e o azul.

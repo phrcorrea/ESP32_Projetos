@@ -1,5 +1,5 @@
 /*
-  ESP32-S3 + BME280 + OLED SSD1306 + MQTT/TLS - v1.6.0
+  ESP32-S3 + BME280 + OLED SSD1306 + MQTT/TLS - v1.7.0
 
   Estacao de clima: le temperatura, umidade e pressao barometrica
   do BME280 por I2C e publica o estado retido via MQTT/TLS para
@@ -76,6 +76,29 @@
   manual vence o noturno; display=on volta ao comportamento
   do modo. Estado publica "night_mode" e "night_active".
 
+  Confiabilidade (v1.7.0): watchdog supervisor + backoff de
+  reconexao. Uma tarefa supervisora (wdtTask) vigia heartbeats
+  de progresso do setup (60 s entre checkpoints), do loop
+  (30 s; em OTA: teto absoluto de 360 s desde o inicio, 60 s
+  sem progresso no download, 60 s na finalizacao), da tarefa
+  MQTT (30 s; 120 s conectando) e da tarefa do display
+  (30 s -- display travado reinicia a estacao, decisao
+  consciente: I2C preso e falha de verdade, nao cosmetica).
+  A supervisora e a unica inscrita no TWDT do core. Ao
+  disparar, grava causa/idade/contadores em RTC, loga uma
+  linha e reinicia; o estado publica wdt_armed, wdt_restarts
+  (desde o power-on), wdt_last_cause, wdt_last_age_s e
+  wdt_degraded. A partir de 4 restarts consecutivos os prazos
+  nao-OTA multiplicam por 4 (degradado) ate um boot passar de
+  15 min. Reconexoes com backoff e jitter de +-20%: Wi-Fi
+  espera 15/30/30 s entre tentativas (do inicio), MQTT
+  5/10/20/40/60 s apos falha (do fim; auth recusada vai
+  direto para 60 s), publish falho repete em 2/4/8/10 s sem
+  flood de Serial. Sucesso so zera a escada apos 60 s
+  conectado (flap curto conta como falha). Contadores novos
+  no estado: wifi_attempts, mqtt_attempts, publish_failures.
+  Nada muda em topicos, comandos, OLED, noturno ou OTA.
+
   Display OLED SSD1306 0,96" 128x64 (opcional), no mesmo
   barramento I2C do BME280 (0x3C, com busca em 0x3D): mostra
   temperatura, umidade, pressao e estado Wi-Fi/MQTT. Se o
@@ -124,6 +147,10 @@
 #include <esp_ota_ops.h>
 #define HAVE_ESP_OTA_OPS 1
 #endif
+#if __has_include(<esp_task_wdt.h>)
+#include <esp_task_wdt.h>
+#define HAVE_ESP_TASK_WDT 1
+#endif
 
 #include "config.h"
 
@@ -160,7 +187,38 @@
 #define MQTT_TOPIC_PREFIX "esp32-clima"
 #endif
 
-#define FIRMWARE_VERSION "1.6.0"
+#define FIRMWARE_VERSION "1.7.0"
+
+// --- Watchdog supervisor (v1.7.0): prazos de heartbeat ---
+// A wdtTask avalia a cada 500 ms; comparacoes com (int32_t)
+// para o wrap do millis nao disparar falso positivo.
+static const uint32_t WDT_SETUP_DEADLINE_MS = 60000;
+static const uint32_t WDT_LOOP_DEADLINE_MS = 30000;
+static const uint32_t WDT_MQTT_DEADLINE_MS = 30000;
+static const uint32_t WDT_MQTT_CONNECT_DEADLINE_MS = 120000;
+static const uint32_t WDT_DISPLAY_DEADLINE_MS = 30000;
+static const uint32_t WDT_START_DEADLINE_MS = 10000;
+static const uint32_t WDT_OTA_STALL_MS = 60000;
+static const uint32_t WDT_OTA_FINALIZE_MS = 60000;
+static const uint32_t WDT_OTA_ABSOLUTE_MS = 360000;
+static const uint32_t WDT_STABLE_BOOT_MS = 15UL * 60UL * 1000UL;
+static const uint32_t WDT_DEGRADED_AFTER = 4;  // restarts seguidos
+
+// --- Backoff de reconexao (v1.7.0) ---
+// Esperas base por falha consecutiva (teto na ultima), jitter
+// de +-20% com clamp. Dono unico do estado: a tarefa MQTT.
+static const uint32_t WIFI_BACKOFF_MS[] = {15000, 30000, 30000};
+static const uint32_t MQTT_BACKOFF_MS[] = {5000, 10000, 20000, 40000, 60000};
+static const uint32_t PUBLISH_BACKOFF_MS[] = {2000, 4000, 8000, 10000};
+static const uint32_t BACKOFF_STABLE_MS = 60000;  // p/ zerar a escada
+
+// Declaracoes antecipadas: os prototipos automaticos do Arduino
+// IDE sao gerados no topo e precisam conhecer estes tipos.
+struct WdtRtc;
+struct WdtSnapshot;
+struct Backoff;
+enum WdtCause : int;
+enum MqttConnectResult : int;
 
 static const char MQTT_ROOT_CA[] = R"EOF(
 -----BEGIN CERTIFICATE-----
@@ -235,7 +293,11 @@ static volatile bool forcePublish = true;
 static volatile uint32_t mqttReconnects = 0;
 static volatile uint32_t wifiReconnects = 0;
 static volatile uint32_t sensorErrors = 0;
+static volatile uint32_t wifiAttempts = 0;
+static volatile uint32_t mqttAttempts = 0;
+static volatile uint32_t publishFailures = 0;
 static bool wifiWasConnected = false;
+static bool wifiEverConnected = false;
 static bool mqttEverConnected = false;
 
 // --- LDR: iluminacao ambiente (v1.5.0) ---
@@ -455,6 +517,298 @@ static void setOtaError(const char *text) {
   if (otaMutex && xSemaphoreTake(otaMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
     snprintf(otaError, sizeof(otaError), "%s", text);
     xSemaphoreGive(otaMutex);
+  }
+}
+
+// --- Watchdog supervisor (v1.7.0) ---
+// Hibrido: a wdtTask vigia heartbeats de progresso (volatile,
+// sem mutex, sem heap) de setup/loop/MQTT/display e e a unica
+// inscrita no TWDT do core (se ela travar, o TWDT reinicia).
+// A ledTask nao e monitorada: LED travado nao mata a estacao.
+// Display travado reinicia de proposito (I2C preso e falha
+// real). Simulacao host dos prazos: testes/sim_watchdog.cpp.
+enum WdtCause : int {
+  WDT_NONE = 0, WDT_SETUP, WDT_LOOP, WDT_MQTT, WDT_MQTT_CONNECT,
+  WDT_DISPLAY, WDT_OTA_PRE, WDT_OTA_STALL, WDT_OTA_DEADLINE,
+  WDT_OTA_FINALIZE, WDT_MQTT_START, WDT_DISPLAY_START
+};
+enum LoopPhase { LOOP_NORMAL = 0, LOOP_OTA_PRE, LOOP_OTA_DOWNLOAD, LOOP_OTA_FINALIZE };
+enum MqttPhase { MQTT_NORMAL = 0, MQTT_CONNECTING };
+
+static const char *wdtCauseText(int cause) {
+  switch (cause) {
+    case WDT_SETUP: return "setup";
+    case WDT_LOOP: return "loop";
+    case WDT_MQTT: return "mqtt";
+    case WDT_MQTT_CONNECT: return "mqtt_connect";
+    case WDT_DISPLAY: return "display";
+    case WDT_OTA_PRE: return "ota_pre";
+    case WDT_OTA_STALL: return "ota_stall";
+    case WDT_OTA_DEADLINE: return "ota_deadline";
+    case WDT_OTA_FINALIZE: return "ota_finalize";
+    case WDT_MQTT_START: return "mqtt_start";
+    case WDT_DISPLAY_START: return "display_start";
+    default: return "none";
+  }
+}
+
+// Registro em RTC: sobrevive ao restart do watchdog, zera no
+// power-on. magic+checksum protegem contra lixo de boot frio.
+struct WdtRtc {
+  uint32_t magic;
+  uint32_t bootCount;
+  uint32_t totalRestarts;       // desde o power-on
+  uint32_t consecutiveRestarts;
+  uint32_t pendingCause;        // causa do disparo que reiniciou
+  uint32_t pendingAgeS;
+  uint32_t pendingUptimeS;
+  uint32_t wifiAttempts;
+  uint32_t mqttAttempts;
+  uint32_t publishFailures;
+  uint32_t checksum;
+};
+static const uint32_t WDT_RTC_MAGIC = 0x57445431;  // "WDT1"
+static RTC_DATA_ATTR WdtRtc wdtRtc;
+
+static uint32_t wdtRtcChecksum(const WdtRtc &r) {
+  return r.magic ^ (r.bootCount * 2654435761u) ^ r.totalRestarts ^
+         (r.consecutiveRestarts << 8) ^ (r.pendingCause << 16) ^
+         r.pendingAgeS ^ r.pendingUptimeS ^ r.wifiAttempts ^
+         r.mqttAttempts ^ r.publishFailures ^ 0xA5A5A5A5u;
+}
+static void wdtRtcSeal() { wdtRtc.checksum = wdtRtcChecksum(wdtRtc); }
+
+// Estado publicado (RAM): causa so vale se foi o boot
+// imediatamente anterior que o watchdog reiniciou.
+static volatile bool wdtArmed = false;
+static volatile uint32_t wdtRestarts = 0;
+static volatile int wdtLastCause = WDT_NONE;
+static volatile uint32_t wdtLastAgeS = 0;
+static volatile bool wdtDegraded = false;
+
+// Heartbeats: quem bate e o dono; quem le e a wdtTask.
+static volatile uint32_t wdtSetupBeatMs = 0;
+static volatile bool wdtSetupDone = false;
+static volatile uint32_t wdtSetupDoneMs = 0;
+static volatile int wdtLoopPhase = LOOP_NORMAL;
+static volatile uint32_t wdtLoopBeatMs = 0;
+static volatile uint32_t wdtOtaStartMs = 0;
+static volatile int wdtMqttPhase = MQTT_NORMAL;
+static volatile uint32_t wdtMqttBeatMs = 0;
+static volatile bool wdtMqttSeen = false;
+static volatile uint32_t wdtDisplayBeatMs = 0;
+static volatile bool wdtDisplaySeen = false;
+
+static void wdtBeatSetup() { wdtSetupBeatMs = millis(); }
+static void wdtBeatLoop() { wdtLoopBeatMs = millis(); }
+static void wdtBeatMqtt() {
+  wdtMqttBeatMs = millis();
+  wdtMqttSeen = true;
+}
+static void wdtBeatDisplay() {
+  wdtDisplayBeatMs = millis();
+  wdtDisplaySeen = true;
+}
+// Helper da displayTask: bate em todos os caminhos, inclusive
+// nos continues (display off, sem OLED, splash de boot).
+static void displayDelayBeat(uint32_t ms) {
+  wdtBeatDisplay();
+  vTaskDelay(pdMS_TO_TICKS(ms));
+}
+
+struct WdtSnapshot {
+  uint32_t nowMs;
+  bool setupDone;
+  uint32_t setupBeatMs;
+  uint32_t setupDoneMs;
+  int loopPhase;
+  uint32_t loopBeatMs;
+  uint32_t otaStartMs;
+  int mqttPhase;
+  uint32_t mqttBeatMs;
+  bool mqttSeen;
+  uint32_t displayBeatMs;
+  bool displaySeen;
+  bool degraded;
+};
+
+static uint32_t wdtAgeMs(uint32_t nowMs, uint32_t beatMs) {
+  return (uint32_t)(int32_t)(nowMs - beatMs);
+}
+
+// Funcao pura dos prazos (espelhada em testes/sim_watchdog.cpp).
+static WdtCause wdtEvaluate(const WdtSnapshot &s, uint32_t *ageMsOut) {
+  const uint32_t mult = s.degraded ? 4u : 1u;  // so prazos nao-OTA
+  if (!s.setupDone) {
+    uint32_t age = wdtAgeMs(s.nowMs, s.setupBeatMs);
+    if (age > WDT_SETUP_DEADLINE_MS * mult) {
+      if (ageMsOut) *ageMsOut = age;
+      return WDT_SETUP;
+    }
+    return WDT_NONE;
+  }
+  if (s.loopPhase == LOOP_OTA_PRE) {
+    uint32_t age = wdtAgeMs(s.nowMs, s.otaStartMs);
+    if (age > WDT_OTA_ABSOLUTE_MS) {
+      if (ageMsOut) *ageMsOut = age;
+      return WDT_OTA_PRE;
+    }
+  } else if (s.loopPhase == LOOP_OTA_DOWNLOAD) {
+    uint32_t total = wdtAgeMs(s.nowMs, s.otaStartMs);
+    if (total > WDT_OTA_ABSOLUTE_MS) {
+      if (ageMsOut) *ageMsOut = total;
+      return WDT_OTA_DEADLINE;
+    }
+    uint32_t age = wdtAgeMs(s.nowMs, s.loopBeatMs);
+    if (age > WDT_OTA_STALL_MS) {
+      if (ageMsOut) *ageMsOut = age;
+      return WDT_OTA_STALL;
+    }
+  } else if (s.loopPhase == LOOP_OTA_FINALIZE) {
+    uint32_t age = wdtAgeMs(s.nowMs, s.loopBeatMs);
+    if (age > WDT_OTA_FINALIZE_MS) {
+      if (ageMsOut) *ageMsOut = age;
+      return WDT_OTA_FINALIZE;
+    }
+  } else {
+    uint32_t age = wdtAgeMs(s.nowMs, s.loopBeatMs);
+    if (age > WDT_LOOP_DEADLINE_MS * mult) {
+      if (ageMsOut) *ageMsOut = age;
+      return WDT_LOOP;
+    }
+  }
+  if (!s.mqttSeen) {
+    uint32_t age = wdtAgeMs(s.nowMs, s.setupDoneMs);
+    if (age > WDT_START_DEADLINE_MS * mult) {
+      if (ageMsOut) *ageMsOut = age;
+      return WDT_MQTT_START;
+    }
+  } else {
+    uint32_t limit = (s.mqttPhase == MQTT_CONNECTING
+                          ? WDT_MQTT_CONNECT_DEADLINE_MS
+                          : WDT_MQTT_DEADLINE_MS) * mult;
+    uint32_t age = wdtAgeMs(s.nowMs, s.mqttBeatMs);
+    if (age > limit) {
+      if (ageMsOut) *ageMsOut = age;
+      return s.mqttPhase == MQTT_CONNECTING ? WDT_MQTT_CONNECT : WDT_MQTT;
+    }
+  }
+  if (!s.displaySeen) {
+    uint32_t age = wdtAgeMs(s.nowMs, s.setupDoneMs);
+    if (age > WDT_START_DEADLINE_MS * mult) {
+      if (ageMsOut) *ageMsOut = age;
+      return WDT_DISPLAY_START;
+    }
+  } else {
+    uint32_t age = wdtAgeMs(s.nowMs, s.displayBeatMs);
+    if (age > WDT_DISPLAY_DEADLINE_MS * mult) {
+      if (ageMsOut) *ageMsOut = age;
+      return WDT_DISPLAY;
+    }
+  }
+  return WDT_NONE;
+}
+
+// Chamado uma vez no setup, antes de criar a wdtTask.
+static void wdtInit() {
+  bool valid = wdtRtc.magic == WDT_RTC_MAGIC &&
+               wdtRtc.checksum == wdtRtcChecksum(wdtRtc);
+  if (!valid || esp_reset_reason() == ESP_RST_POWERON) {
+    memset(&wdtRtc, 0, sizeof(wdtRtc));
+    wdtRtc.magic = WDT_RTC_MAGIC;
+  }
+  wdtRtc.bootCount++;
+  wdtRestarts = wdtRtc.totalRestarts;
+  wdtDegraded = wdtRtc.consecutiveRestarts >= WDT_DEGRADED_AFTER;
+  if (wdtRtc.pendingCause != WDT_NONE) {
+    wdtLastCause = (int)wdtRtc.pendingCause;
+    wdtLastAgeS = wdtRtc.pendingAgeS;
+    Serial.printf("[WDT] boot apos restart do watchdog: causa=%s idade=%lu s "
+                  "uptime anterior=%lu s restarts=%lu consecutivos=%lu%s\n",
+                  wdtCauseText(wdtLastCause), (unsigned long)wdtLastAgeS,
+                  (unsigned long)wdtRtc.pendingUptimeS,
+                  (unsigned long)wdtRtc.totalRestarts,
+                  (unsigned long)wdtRtc.consecutiveRestarts,
+                  wdtDegraded ? " (degradado: prazos nao-OTA x4)" : "");
+  }
+  // Causa consumida: se este boot morrer por outro motivo, o
+  // proximo nao herda uma causa velha.
+  wdtRtc.pendingCause = WDT_NONE;
+  wdtRtc.pendingAgeS = 0;
+  wdtRtc.pendingUptimeS = 0;
+  wdtRtcSeal();
+  wdtSetupBeatMs = millis();
+  wdtLoopBeatMs = millis();
+}
+
+static void wdtFire(WdtCause cause, uint32_t ageMs) {
+  wdtRtc.totalRestarts++;
+  wdtRtc.consecutiveRestarts++;
+  wdtRtc.pendingCause = (uint32_t)cause;
+  wdtRtc.pendingAgeS = ageMs / 1000;
+  wdtRtc.pendingUptimeS = millis() / 1000;
+  wdtRtc.wifiAttempts = wifiAttempts;
+  wdtRtc.mqttAttempts = mqttAttempts;
+  wdtRtc.publishFailures = publishFailures;
+  wdtRtcSeal();
+  // Uma linha, sem mutex e sem publicar offline: o Last Will
+  // cobre a queda; aqui o importante e sair do travamento.
+  Serial.printf("[WDT] DISPARO causa=%s idade=%lu s uptime=%lu s "
+                "restarts=%lu consecutivos=%lu; reiniciando\n",
+                wdtCauseText((int)cause), (unsigned long)(ageMs / 1000),
+                (unsigned long)(millis() / 1000),
+                (unsigned long)wdtRtc.totalRestarts,
+                (unsigned long)wdtRtc.consecutiveRestarts);
+  Serial.flush();
+  vTaskDelay(pdMS_TO_TICKS(100));
+  ESP.restart();
+}
+
+static void wdtTask(void *parameter) {
+  (void)parameter;
+#ifdef HAVE_ESP_TASK_WDT
+  // So ela se inscreve no TWDT do core; nao reconfigura nada.
+  wdtArmed = (esp_task_wdt_add(nullptr) == ESP_OK);
+  if (!wdtArmed) {
+    Serial.println("[WDT] esp_task_wdt_add falhou: supervisor sem TWDT, health degradado");
+  }
+#else
+  wdtArmed = false;
+  Serial.println("[WDT] esp_task_wdt.h ausente neste core: health degradado");
+#endif
+  bool stableCounted = false;
+  for (;;) {
+#ifdef HAVE_ESP_TASK_WDT
+    if (wdtArmed) esp_task_wdt_reset();
+#endif
+    uint32_t now = millis();
+    if (!stableCounted && now >= WDT_STABLE_BOOT_MS) {
+      stableCounted = true;
+      if (wdtRtc.consecutiveRestarts > 0) {
+        wdtRtc.consecutiveRestarts = 0;
+        wdtRtcSeal();
+        wdtDegraded = false;
+        Serial.println("[WDT] boot estavel ha 15 min: restarts consecutivos zerados");
+      }
+    }
+    WdtSnapshot snap;
+    snap.nowMs = now;
+    snap.setupDone = wdtSetupDone;
+    snap.setupBeatMs = wdtSetupBeatMs;
+    snap.setupDoneMs = wdtSetupDoneMs;
+    snap.loopPhase = wdtLoopPhase;
+    snap.loopBeatMs = wdtLoopBeatMs;
+    snap.otaStartMs = wdtOtaStartMs;
+    snap.mqttPhase = wdtMqttPhase;
+    snap.mqttBeatMs = wdtMqttBeatMs;
+    snap.mqttSeen = wdtMqttSeen;
+    snap.displayBeatMs = wdtDisplayBeatMs;
+    snap.displaySeen = wdtDisplaySeen;
+    snap.degraded = wdtDegraded;
+    uint32_t ageMs = 0;
+    WdtCause cause = wdtEvaluate(snap, &ageMs);
+    if (cause != WDT_NONE) wdtFire(cause, ageMs);
+    vTaskDelay(pdMS_TO_TICKS(500));
   }
 }
 
@@ -839,49 +1193,78 @@ static void readSensor() {
 
 static bool timeValid() { return time(nullptr) > 1700000000; }
 
-// Wi-Fi e NTP nao bloqueantes: a tarefa MQTT nunca fica presa
-// esperando conexao ou relogio; ela apenas dispara as tentativas
-// e segue o ciclo.
-static void serviceWifi() {
-  static bool beginIssued = false;
-  static uint32_t lastAttemptMs = 0;
-  if (WiFi.status() == WL_CONNECTED) {
-    if (!wifiWasConnected) {
-      if (beginIssued) wifiReconnects++;
-      wifiWasConnected = true;
-      Serial.printf("[WiFi] conectado, IP %s, RSSI %d dBm\n",
-                    WiFi.localIP().toString().c_str(), WiFi.RSSI());
-    }
-    return;
-  }
-  wifiWasConnected = false;
-  if (credWifiSsid[0] == '\0') {
-    // Sem credenciais (secrets_source=none): nao tenta conectar
-    // em rede vazia; avisa no Serial a cada 30 s e segue medindo.
-    if (millis() - lastAttemptMs >= 30000) {
-      lastAttemptMs = millis();
-      Serial.println("[WiFi] sem credenciais (secrets_source=none); aguardando provisionamento via USB");
-    }
-    return;
-  }
-  if (!beginIssued || millis() - lastAttemptMs >= 10000) {
-    lastAttemptMs = millis();
-    beginIssued = true;
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(credWifiSsid, credWifiPassword);
-    Serial.printf("[WiFi] tentativa de conexao em %s\n", credWifiSsid);
+// --- Backoff de reconexao (v1.7.0) ---
+// Estado com dono unico (tarefa MQTT), sem mutex: esperas por
+// timestamp dentro do ciclo de 50 ms, nunca delay longo.
+// Comparacoes com (int32_t) para o wrap do millis.
+// Simulacao host: testes/sim_backoff.cpp.
+struct Backoff {
+  uint32_t failures = 0;       // falhas consecutivas na escada
+  uint32_t nextAttemptMs = 0;  // proxima tentativa permitida
+  uint32_t upSinceMs = 0;      // quando conectou (estabilidade)
+  bool up = false;
+};
+static Backoff wifiBackoff;
+static Backoff mqttBackoff;
+static Backoff publishBackoff;
+static uint32_t wifiDownSinceMs = 0;
+static uint32_t wifiAttemptsInOutage = 0;
+static uint32_t mqttDownSinceMs = 0;
+static uint32_t mqttAttemptsInOutage = 0;
+static bool mqttWasConnected = false;
+
+// Espera com jitter de +-20% (jitterPermille 800..1200) e clamp.
+static uint32_t backoffWaitMs(uint32_t baseMs, uint32_t jitterPermille,
+                              uint32_t minMs, uint32_t maxMs) {
+  uint32_t wait = (uint32_t)((uint64_t)baseMs * jitterPermille / 1000u);
+  if (wait < minMs) wait = minMs;
+  if (wait > maxMs) wait = maxMs;
+  return wait;
+}
+static uint32_t backoffBaseMs(const uint32_t *table, int count,
+                              uint32_t failures) {
+  int idx = (int)failures - 1;
+  if (idx < 0) idx = 0;
+  if (idx >= count) idx = count - 1;
+  return table[idx];
+}
+static bool backoffDue(uint32_t nowMs, uint32_t nextAttemptMs) {
+  return (int32_t)(nowMs - nextAttemptMs) >= 0;
+}
+static uint32_t backoffJitterPermille() {
+  return 800u + (esp_random() % 401u);
+}
+// Agenda a proxima tentativa a partir de fromMs; retorna a espera.
+static uint32_t backoffSchedule(Backoff &b, const uint32_t *table, int count,
+                                uint32_t fromMs, uint32_t minMs, uint32_t maxMs) {
+  uint32_t wait = backoffWaitMs(backoffBaseMs(table, count, b.failures),
+                                backoffJitterPermille(), minMs, maxMs);
+  b.nextAttemptMs = fromMs + wait;
+  return wait;
+}
+// Sucesso so zera a escada apos BACKOFF_STABLE_MS conectado;
+// chamado todo ciclo enquanto conectado.
+static void backoffTickStable(Backoff &b, uint32_t nowMs) {
+  if (b.up && b.failures > 0 &&
+      (int32_t)(nowMs - b.upSinceMs) >= (int32_t)BACKOFF_STABLE_MS) {
+    b.failures = 0;
   }
 }
 
-static void serviceTime() {
+// Wi-Fi e NTP nao bloqueantes: a tarefa MQTT nunca fica presa
+// esperando conexao ou relogio; ela apenas dispara as tentativas
+// (com backoff) e segue o ciclo.
+static void serviceTime(bool forceNtp) {
   static bool configIssued = false;
   static uint32_t lastConfigMs = 0;
   if (WiFi.status() != WL_CONNECTED) return;
   uint32_t now = millis();
-  // Primeira vez, relogio invalido (tenta a cada 60 s) ou
-  // re-sincronizacao periodica a cada 6 h. configTime so
+  // Primeira vez, relogio invalido (tenta a cada 60 s), pedido
+  // forcado com relogio invalido (Wi-Fi voltou apos queda longa)
+  // ou re-sincronizacao periodica a cada 6 h. configTime so
   // dispara o SNTP; nao bloqueia nem derruba o MQTT conectado.
   bool due = !configIssued ||
+             (forceNtp && !timeValid()) ||
              (!timeValid() && now - lastConfigMs >= 60000) ||
              (now - lastConfigMs >= 6UL * 60UL * 60UL * 1000UL);
   if (!due) return;
@@ -890,6 +1273,79 @@ static void serviceTime() {
   configIssued = true;
   lastConfigMs = now;
   Serial.println("[NTP] sincronizacao solicitada (nao bloqueante)");
+}
+
+static void serviceWifi() {
+  static uint32_t lastNoCredLogMs = 0;
+  static uint32_t lastAttemptLogMs = 0;
+  static bool attemptLogIssued = false;
+  uint32_t now = millis();
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!wifiWasConnected) {
+      wifiWasConnected = true;
+      wifiBackoff.up = true;
+      wifiBackoff.upSinceMs = now;
+      if (wifiEverConnected) wifiReconnects++;
+      wifiEverConnected = true;
+      uint32_t downMs = now - wifiDownSinceMs;
+      Serial.printf("[WiFi] conectado, IP %s, RSSI %d dBm (apos %lu s, %lu tentativas)\n",
+                    WiFi.localIP().toString().c_str(), WiFi.RSSI(),
+                    (unsigned long)(downMs / 1000),
+                    (unsigned long)wifiAttemptsInOutage);
+      wifiAttemptsInOutage = 0;
+      attemptLogIssued = false;
+      if (downMs >= 30000) {
+        // Queda longa: MQTT tenta na hora (agenda zerada) e o
+        // NTP e forcado se o relogio estiver invalido.
+        mqttBackoff.failures = 0;
+        mqttBackoff.nextAttemptMs = now;
+        if (!timeValid()) serviceTime(true);
+      }
+    }
+    backoffTickStable(wifiBackoff, now);
+    return;
+  }
+  if (wifiWasConnected) {
+    // Transicao conectado -> fora: flap curto continua a escada;
+    // queda apos estabilidade zera (proxima tentativa imediata
+    // quando a agenda permitir -- aqui, na hora).
+    wifiWasConnected = false;
+    bool stable = wifiBackoff.up &&
+                  (int32_t)(now - wifiBackoff.upSinceMs) >= (int32_t)BACKOFF_STABLE_MS;
+    wifiBackoff.up = false;
+    wifiDownSinceMs = now;
+    wifiAttemptsInOutage = 0;
+    if (stable) {
+      wifiBackoff.failures = 0;
+      wifiBackoff.nextAttemptMs = now;
+    }
+    Serial.println("[WiFi] desconectou");
+  }
+  if (credWifiSsid[0] == '\0') {
+    // Sem credenciais (secrets_source=none): nao tenta conectar
+    // em rede vazia; avisa no Serial a cada 30 s e segue medindo.
+    // Pre-requisito ausente nao e falha: nao conta nem agenda.
+    if (now - lastNoCredLogMs >= 30000) {
+      lastNoCredLogMs = now;
+      Serial.println("[WiFi] sem credenciais (secrets_source=none); aguardando provisionamento via USB");
+    }
+    return;
+  }
+  if (!backoffDue(now, wifiBackoff.nextAttemptMs)) return;
+  // Tentativa: espera medida do INICIO (associacao/DHCP lentos
+  // nao sao reiniciados por um WiFi.begin repetido cedo demais).
+  wifiAttempts = wifiAttempts + 1;
+  wifiAttemptsInOutage++;
+  wifiBackoff.failures++;
+  uint32_t wait = backoffSchedule(wifiBackoff, WIFI_BACKOFF_MS, 3, now, 12000, 30000);
+  WiFi.begin(credWifiSsid, credWifiPassword);
+  if (!attemptLogIssued || now - lastAttemptLogMs >= 60000) {
+    attemptLogIssued = true;
+    lastAttemptLogMs = now;
+    Serial.printf("[WiFi] tentativa %lu (proxima em ate %lu s se nao conectar)\n",
+                  (unsigned long)wifiAttemptsInOutage,
+                  (unsigned long)(wait / 1000));
+  }
 }
 
 // Anti-SSRF: a URL do OTA nao pode apontar para a rede local.
@@ -1071,6 +1527,7 @@ static bool publishState() {
   if (otaState == 1) health = "ota";
   else if (!timeValid()) health = "time_unsynced";
   else if (readingAgeS > 60) health = "stale";
+  else if (!wdtArmed) health = "degraded";  // supervisor sem TWDT
 
   char lightJson[128];
   if (r.lightRaw >= 0) {
@@ -1088,19 +1545,19 @@ static bool publishState() {
       "{\"sensor\":\"BME280\",\"sensor_ok\":true,\"i2c_address\":\"0x%02X\","
       "\"temperature_c\":%.2f,\"humidity_pct\":%.1f,\"pressure_hpa\":%.2f,"
       "\"altitude_m\":%.1f,\"interval_s\":%lu,\"sequence\":%lu,"
-      "\"epoch\":%ld,\"rssi_dbm\":%d,\"uptime_s\":%lu,\"heap_free\":%u,\"chip_temp_c\":%.1f,\"reset_reason\":\"%s\",\"mqtt_reconnects\":%lu,\"wifi_reconnects\":%lu,\"sensor_errors\":%lu,\"wifi_channel\":%d,\"ip\":\"%s\",\"firmware\":\"%s\",\"time_valid\":%s,\"health\":\"%s\",\"reading_age_s\":%lu,\"display_on\":%s,\"night_mode\":\"%s\",\"night_active\":%s,\"secrets_source\":\"%s\"%s%s}",
+      "\"epoch\":%ld,\"rssi_dbm\":%d,\"uptime_s\":%lu,\"heap_free\":%u,\"chip_temp_c\":%.1f,\"reset_reason\":\"%s\",\"mqtt_reconnects\":%lu,\"wifi_reconnects\":%lu,\"sensor_errors\":%lu,\"wifi_channel\":%d,\"ip\":\"%s\",\"firmware\":\"%s\",\"time_valid\":%s,\"health\":\"%s\",\"reading_age_s\":%lu,\"display_on\":%s,\"night_mode\":\"%s\",\"night_active\":%s,\"secrets_source\":\"%s\",\"wifi_attempts\":%lu,\"mqtt_attempts\":%lu,\"publish_failures\":%lu,\"wdt_armed\":%s,\"wdt_restarts\":%lu,\"wdt_last_cause\":\"%s\",\"wdt_last_age_s\":%lu,\"wdt_degraded\":%s%s%s}",
       r.i2cAddress, r.temperatureC, r.humidityPct, r.pressureHpa,
       r.altitudeM, (unsigned long)publishIntervalS,
       (unsigned long)r.sequence, (long)r.epoch, WiFi.RSSI(),
-      (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), temperatureRead(), resetReasonText(), (unsigned long)mqttReconnects, (unsigned long)wifiReconnects, (unsigned long)sensorErrors, WiFi.channel(), WiFi.localIP().toString().c_str(), FIRMWARE_VERSION, timeValid() ? "true" : "false", health, (unsigned long)readingAgeS, displayOn ? "true" : "false", nightModeText(), nightActive ? "true" : "false", secretsSource, lightJson, otaJson);
+      (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), temperatureRead(), resetReasonText(), (unsigned long)mqttReconnects, (unsigned long)wifiReconnects, (unsigned long)sensorErrors, WiFi.channel(), WiFi.localIP().toString().c_str(), FIRMWARE_VERSION, timeValid() ? "true" : "false", health, (unsigned long)readingAgeS, displayOn ? "true" : "false", nightModeText(), nightActive ? "true" : "false", secretsSource, (unsigned long)wifiAttempts, (unsigned long)mqttAttempts, (unsigned long)publishFailures, wdtArmed ? "true" : "false", (unsigned long)wdtRestarts, wdtCauseText(wdtLastCause), (unsigned long)wdtLastAgeS, wdtDegraded ? "true" : "false", lightJson, otaJson);
   } else {
     jsonLen = snprintf(json, sizeof(json),
       "{\"sensor\":\"BME280\",\"sensor_ok\":false,"
       "\"interval_s\":%lu,\"sequence\":%lu,\"epoch\":%ld,"
-      "\"rssi_dbm\":%d,\"uptime_s\":%lu,\"heap_free\":%u,\"chip_temp_c\":%.1f,\"reset_reason\":\"%s\",\"mqtt_reconnects\":%lu,\"wifi_reconnects\":%lu,\"sensor_errors\":%lu,\"wifi_channel\":%d,\"ip\":\"%s\",\"firmware\":\"%s\",\"time_valid\":%s,\"health\":\"degraded\",\"reading_age_s\":%lu,\"display_on\":%s,\"night_mode\":\"%s\",\"night_active\":%s,\"secrets_source\":\"%s\"%s%s}",
+      "\"rssi_dbm\":%d,\"uptime_s\":%lu,\"heap_free\":%u,\"chip_temp_c\":%.1f,\"reset_reason\":\"%s\",\"mqtt_reconnects\":%lu,\"wifi_reconnects\":%lu,\"sensor_errors\":%lu,\"wifi_channel\":%d,\"ip\":\"%s\",\"firmware\":\"%s\",\"time_valid\":%s,\"health\":\"degraded\",\"reading_age_s\":%lu,\"display_on\":%s,\"night_mode\":\"%s\",\"night_active\":%s,\"secrets_source\":\"%s\",\"wifi_attempts\":%lu,\"mqtt_attempts\":%lu,\"publish_failures\":%lu,\"wdt_armed\":%s,\"wdt_restarts\":%lu,\"wdt_last_cause\":\"%s\",\"wdt_last_age_s\":%lu,\"wdt_degraded\":%s%s%s}",
       (unsigned long)publishIntervalS, (unsigned long)r.sequence,
       (long)time(nullptr), WiFi.RSSI(),
-      (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), temperatureRead(), resetReasonText(), (unsigned long)mqttReconnects, (unsigned long)wifiReconnects, (unsigned long)sensorErrors, WiFi.channel(), WiFi.localIP().toString().c_str(), FIRMWARE_VERSION, timeValid() ? "true" : "false", (unsigned long)readingAgeS, displayOn ? "true" : "false", nightModeText(), nightActive ? "true" : "false", secretsSource, lightJson, otaJson);
+      (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), temperatureRead(), resetReasonText(), (unsigned long)mqttReconnects, (unsigned long)wifiReconnects, (unsigned long)sensorErrors, WiFi.channel(), WiFi.localIP().toString().c_str(), FIRMWARE_VERSION, timeValid() ? "true" : "false", (unsigned long)readingAgeS, displayOn ? "true" : "false", nightModeText(), nightActive ? "true" : "false", secretsSource, (unsigned long)wifiAttempts, (unsigned long)mqttAttempts, (unsigned long)publishFailures, wdtArmed ? "true" : "false", (unsigned long)wdtRestarts, wdtCauseText(wdtLastCause), (unsigned long)wdtLastAgeS, wdtDegraded ? "true" : "false", lightJson, otaJson);
   }
 
   if (jsonLen <= 0 || jsonLen >= (int)sizeof(json)) {
@@ -1109,33 +1566,39 @@ static bool publishState() {
   }
   bool ok = mqtt.publish(stateTopic, json, true);
   if (ok) ledFlashBlue();
-  Serial.printf("[MQTT] state %s: %s\n", ok ? "publicado" : "FALHOU", json);
   return ok;
 }
 
-static bool connectMqtt() {
-  if (mqtt.connected()) return true;
-  if (WiFi.status() != WL_CONNECTED || !timeValid()) return false;
+// Pre-requisito ausente (sem Wi-Fi ou sem hora) nao e falha:
+// nao agenda backoff nem conta tentativa. So Failed agenda.
+enum MqttConnectResult : int { MQTT_CONN_OK, MQTT_CONN_FAILED, MQTT_CONN_NOT_READY };
 
-  Serial.printf("[MQTT] conectando em %s:%d como %s\n",
-                credMqttHost, credMqttPort, clientId);
+static MqttConnectResult connectMqtt(int *stateOut) {
+  if (mqtt.connected()) return MQTT_CONN_OK;
+  if (WiFi.status() != WL_CONNECTED || !timeValid()) return MQTT_CONN_NOT_READY;
+
   bool ok = mqtt.connect(
     clientId, credMqttUsername, credMqttPassword,
     availabilityTopic, 1, true, "offline", true
   );
-  if (!ok) {
-    Serial.printf("[MQTT] falhou, estado=%d, heap=%u\n",
-                  mqtt.state(), (unsigned)ESP.getFreeHeap());
-    return false;
+  if (stateOut) *stateOut = mqtt.state();
+  if (!ok) return MQTT_CONN_FAILED;
+  wdtBeatMqtt();
+  // Sucesso completo = connect + subscribe + publish online,
+  // nessa ordem, checando retornos. Subscribe falho deixaria a
+  // placa publicando mas surda a comandos: desconecta e o
+  // backoff refaz tudo. Contador so apos sucesso completo.
+  if (!mqtt.subscribe(cmdTopic, 1) ||
+      !mqtt.publish(availabilityTopic, "online", true)) {
+    if (stateOut) *stateOut = mqtt.state();
+    mqtt.disconnect();
+    return MQTT_CONN_FAILED;
   }
   if (mqttEverConnected) mqttReconnects++;
   mqttEverConnected = true;
   mqttOnline = true;
-  mqtt.publish(availabilityTopic, "online", true);
-  mqtt.subscribe(cmdTopic, 1);
   forcePublish = true;
-  Serial.println("[MQTT] conectado");
-  return true;
+  return MQTT_CONN_OK;
 }
 
 // Rollback tardio: o app so e marcado valido apos 5 minutos
@@ -1183,11 +1646,14 @@ static void serviceRollback(bool publishOk) {
 static void mqttTask(void *parameter) {
   (void)parameter;
   uint32_t lastPublishMs = 0;
-  uint32_t lastAttemptMs = 0;
+
+  uint32_t lastMqttFailLogMs = 0;
+  uint32_t lastPublishFailLogMs = 0;
+  bool publishFailLogIssued = false;
 
   for (;;) {
     serviceWifi();
-    serviceTime();
+    serviceTime(false);
     Command cmd;
     while (xQueueReceive(commandQueue, &cmd, 0) == pdTRUE) {
       if (cmd.type == 1) {
@@ -1247,27 +1713,108 @@ static void mqttTask(void *parameter) {
           forcePublish = true;
         }
       }
+      wdtBeatMqtt();  // progresso: comando processado
     }
 
+    uint32_t now = millis();
     if (!mqtt.connected()) {
       mqttOnline = false;
       serviceRollback(false);  // quebra a continuidade dos 5 min
-      if (millis() - lastAttemptMs >= 5000) {
-        lastAttemptMs = millis();
-        connectMqtt();
+      if (mqttWasConnected) {
+        // Queda detectada: estavel >=60 s -> tentativa imediata;
+        // flap curto conta como falha e continua a escada.
+        mqttWasConnected = false;
+        bool stable = mqttBackoff.up &&
+                      (int32_t)(now - mqttBackoff.upSinceMs) >= (int32_t)BACKOFF_STABLE_MS;
+        mqttBackoff.up = false;
+        mqttDownSinceMs = now;
+        mqttAttemptsInOutage = 0;
+        if (stable) {
+          mqttBackoff.failures = 0;
+          mqttBackoff.nextAttemptMs = now;
+        } else {
+          mqttBackoff.failures++;
+          backoffSchedule(mqttBackoff, MQTT_BACKOFF_MS, 5, now, 4000, 60000);
+        }
+        Serial.println("[MQTT] desconectou");
+      }
+      bool ready = WiFi.status() == WL_CONNECTED && timeValid();
+      if (ready && backoffDue(now, mqttBackoff.nextAttemptMs)) {
+        mqttAttempts = mqttAttempts + 1;
+        mqttAttemptsInOutage++;
+        wdtMqttPhase = MQTT_CONNECTING;
+        wdtBeatMqtt();
+        uint32_t attemptStartMs = millis();
+        int mqttState = 0;
+        MqttConnectResult result = connectMqtt(&mqttState);
+        wdtMqttPhase = MQTT_NORMAL;
+        wdtBeatMqtt();
+        uint32_t attemptEndMs = millis();
+        if (result == MQTT_CONN_OK) {
+          mqttWasConnected = true;
+          mqttBackoff.up = true;
+          mqttBackoff.upSinceMs = attemptEndMs;
+          Serial.printf("[MQTT] conectado (apos %lu s, %lu tentativas)\n",
+                        (unsigned long)((attemptEndMs - mqttDownSinceMs) / 1000),
+                        (unsigned long)mqttAttemptsInOutage);
+          mqttAttemptsInOutage = 0;
+        } else if (result == MQTT_CONN_FAILED) {
+          // Espera medida do FIM da tentativa falha. Auth
+          // recusada (state 4/5) salta direto para 60 s.
+          if (mqttState == 4 || mqttState == 5) {
+            mqttBackoff.failures = 5;
+          } else {
+            mqttBackoff.failures++;
+          }
+          uint32_t wait = backoffSchedule(mqttBackoff, MQTT_BACKOFF_MS, 5,
+                                          attemptEndMs, 4000, 60000);
+          if (mqttAttemptsInOutage == 1 ||
+              attemptEndMs - lastMqttFailLogMs >= 60000) {
+            lastMqttFailLogMs = attemptEndMs;
+            Serial.printf("[MQTT] falhou estado=%d duracao=%lu ms heap=%u "
+                          "(proxima tentativa em %lu s)\n",
+                          mqttState,
+                          (unsigned long)(attemptEndMs - attemptStartMs),
+                          (unsigned)ESP.getFreeHeap(),
+                          (unsigned long)(wait / 1000));
+          }
+        }
+        // MQTT_CONN_NOT_READY: pre-requisito sumiu no meio; nao agenda
+        // nem conta como falha (tentativa ja contada e rara).
       }
     } else {
       mqtt.loop();
+      backoffTickStable(mqttBackoff, now);
       uint32_t intervalMs = publishIntervalS * 1000UL;
-      if (forcePublish || millis() - lastPublishMs >= intervalMs) {
+      bool publishDue = forcePublish || now - lastPublishMs >= intervalMs;
+      if (publishDue && backoffDue(now, publishBackoff.nextAttemptMs)) {
         bool published = publishState();
         serviceRollback(published);
         if (published) {
           lastPublishMs = millis();
           forcePublish = false;
+          publishBackoff.failures = 0;
+          publishFailLogIssued = false;
+          Serial.println("[MQTT] state publicado");
+        } else {
+          // forcePublish mantido; repeticao gated pelo backoff
+          // (2/4/8/10 s), sem flood de Serial nem JSON inteiro.
+          publishFailures = publishFailures + 1;
+          publishBackoff.failures++;
+          uint32_t wait = backoffSchedule(publishBackoff, PUBLISH_BACKOFF_MS,
+                                          4, millis(), 2000, 10000);
+          if (!publishFailLogIssued ||
+              millis() - lastPublishFailLogMs >= 60000) {
+            publishFailLogIssued = true;
+            lastPublishFailLogMs = millis();
+            Serial.printf("[MQTT] publish FALHOU (falhas=%lu, proxima em %lu s)\n",
+                          (unsigned long)publishBackoff.failures,
+                          (unsigned long)(wait / 1000));
+          }
         }
       }
     }
+    wdtBeatMqtt();  // fim do ciclo: progresso da tarefa
     vTaskDelay(pdMS_TO_TICKS(50));
   }
 }
@@ -1361,6 +1908,7 @@ static void drawOtaLocked(int progress) {
 
 static void displayTask(void *parameter) {
   (void)parameter;
+  wdtBeatDisplay();
   uint32_t lastSequence = UINT32_MAX;
   int lastState = -1;
   uint32_t lastOledTryMs = 0;
@@ -1379,7 +1927,7 @@ static void displayTask(void *parameter) {
           xSemaphoreGive(i2cMutex);
         }
       }
-      vTaskDelay(pdMS_TO_TICKS(500));
+      displayDelayBeat(500);
       continue;
     }
     if (oledOk && !oledPowered) {
@@ -1404,7 +1952,7 @@ static void displayTask(void *parameter) {
         lastSequence = UINT32_MAX;  // forca redesenho ao aparecer
         appliedDim = -1;
       }
-      vTaskDelay(pdMS_TO_TICKS(1000));
+      displayDelayBeat(1000);
       continue;
     }
 
@@ -1425,7 +1973,7 @@ static void displayTask(void *parameter) {
     // Segura a tela de boot (nome + versao) por ~4 s; OTA tem
     // prioridade e interrompe o splash se comecar nesse meio.
     if (otaState != 1 && (int32_t)(millis() - bootSplashUntilMs) < 0) {
-      vTaskDelay(pdMS_TO_TICKS(200));
+      displayDelayBeat(200);
       continue;
     }
 
@@ -1449,7 +1997,7 @@ static void displayTask(void *parameter) {
         xSemaphoreGive(i2cMutex);
       }
     }
-    vTaskDelay(pdMS_TO_TICKS(1000));
+    displayDelayBeat(1000);
   }
 }
 
@@ -1464,6 +2012,10 @@ static void displayTask(void *parameter) {
 // verificacao: se o hash calculado nao conferir, Update.abort()
 // e nada muda. Sem hash valido, nao ha atualizacao.
 static void otaFail(const char *error, bool updateBegun) {
+  // Volta a fase normal ANTES de qualquer retorno: o watchdog
+  // nao pode cobrar prazo de OTA de um loop ja recuperado.
+  wdtLoopPhase = LOOP_NORMAL;
+  wdtBeatLoop();
   if (updateBegun) Update.abort();
   setOtaError(error);
   otaState = 2;
@@ -1516,6 +2068,15 @@ class OtaSink : public Stream {
       return 0;
     }
     written += size;
+    // Progresso real de download alimenta o watchdog (throttle
+    // de 500 ms); escrita curta/falha nao bate.
+    {
+      uint32_t nowMs = millis();
+      if (nowMs - lastBeatMs_ >= 500) {
+        lastBeatMs_ = nowMs;
+        wdtBeatLoop();
+      }
+    }
     otaDownloadedKb = (int)(written / 1024);
     if (total_ > 0) {
       int percent = (int)((int64_t)written * 100 / total_);
@@ -1547,12 +2108,16 @@ class OtaSink : public Stream {
   int total_;
   uint32_t startMs_;
   int lastLoggedKb_ = -1;
+  uint32_t lastBeatMs_ = 0;
 };
 
 // url/sha256 sao copias locais feitas pelo loop() sob otaMutex:
 // nenhum comando novo altera o que esta em download.
 static void performOta(const char *url, const char *sha256) {
   uint32_t otaStartMs = millis();
+  wdtOtaStartMs = otaStartMs;
+  wdtLoopPhase = LOOP_OTA_PRE;
+  wdtBeatLoop();
   otaAttempted = true;
   otaLastAttemptMs = otaStartMs;
   if (timeValid()) otaLastAttemptEpoch = (uint32_t)time(nullptr);
@@ -1572,6 +2137,8 @@ static void performOta(const char *url, const char *sha256) {
   }
 
   WiFiClientSecure downloadClient;
+  downloadClient.setConnectionTimeout(10000);  // ms
+  downloadClient.setHandshakeTimeout(15);      // segundos
   // Ver comentario acima: a integridade vem do hash do comando
   // MQTT/TLS, nao do certificado do servidor de download.
   downloadClient.setInsecure();
@@ -1653,6 +2220,11 @@ static void performOta(const char *url, const char *sha256) {
     return;
   }
 
+  // GET ok e Update.begin ok: daqui em diante vale o prazo de
+  // stall de 60 s sem progresso (+ teto absoluto de 360 s).
+  wdtLoopPhase = LOOP_OTA_DOWNLOAD;
+  wdtBeatLoop();
+
   mbedtls_sha256_context sha;
   mbedtls_sha256_init(&sha);
   mbedtls_sha256_starts(&sha, 0);  // 0 = SHA-256
@@ -1660,6 +2232,8 @@ static void performOta(const char *url, const char *sha256) {
   OtaSink sink(&sha, limit, total, otaStartMs);
   int streamed = http.writeToStream(&sink);
   http.end();
+  wdtLoopPhase = LOOP_OTA_FINALIZE;
+  wdtBeatLoop();
 
   uint8_t digest[32];
   mbedtls_sha256_finish(&sha, digest);
@@ -1700,6 +2274,7 @@ static void performOta(const char *url, const char *sha256) {
     otaFail("sha256 nao confere", true);
     return;
   }
+  wdtBeatLoop();
   if (!Update.end(true)) {
     Serial.print("[OTA] Update.end falhou: ");
     Serial.println(Update.errorString());
@@ -1715,6 +2290,8 @@ static void performOta(const char *url, const char *sha256) {
   } else {
     otaRunning = false;
   }
+  wdtLoopPhase = LOOP_NORMAL;
+  wdtBeatLoop();
   forcePublish = true;
   Serial.println("[OTA] hash conferiu, firmware gravado; reiniciando");
   // Da tempo de a tarefa MQTT publicar o estado final antes do boot.
@@ -1737,6 +2314,17 @@ void setup() {
     ESP.restart();
   }
 
+  // Watchdog supervisor desde cedo: vigia os checkpoints do
+  // setup (60 s entre eles) e depois loop/MQTT/display.
+  wdtInit();
+  BaseType_t wdtOk = xTaskCreatePinnedToCore(wdtTask, "wdtTask", 4096, nullptr, 2, nullptr, 1);
+  if (wdtOk != pdPASS) {
+    Serial.println("[FATAL] falha ao criar wdtTask; reiniciando");
+    delay(1000);
+    ESP.restart();
+  }
+  wdtBeatSetup();
+
   pinMode(0, INPUT_PULLUP);  // BOOT: segurar 10 s limpa a NVS
   pinMode(LDR_ADC_PIN, INPUT);
   analogReadResolution(12);
@@ -1744,6 +2332,7 @@ void setup() {
   loadLightCalibration();
   loadNightMode();
   loadCredentials();
+  wdtBeatSetup();
 
   snprintf(cmdTopic, sizeof(cmdTopic), "%s/cmd", credTopicPrefix);
   snprintf(stateTopic, sizeof(stateTopic), "%s/state", credTopicPrefix);
@@ -1756,6 +2345,7 @@ void setup() {
 
   beginSensor();
   readSensor();
+  wdtBeatSetup();
   Wire.begin(BME280_SDA_PIN, BME280_SCL_PIN);
   if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
     if (!beginOledLocked()) {
@@ -1763,12 +2353,21 @@ void setup() {
     }
     xSemaphoreGive(i2cMutex);
   }
+  wdtBeatSetup();
+
+  // Wi-Fi: modo uma vez, sem auto-reconnect do core e sem gravar
+  // credencial na NVS do Wi-Fi -- quem agenda e o backoff.
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(false);
 
   tlsClient.setCACert(MQTT_ROOT_CA);
+  tlsClient.setConnectionTimeout(10000);  // ms
+  tlsClient.setHandshakeTimeout(15);      // segundos
   mqtt.setServer(credMqttHost, credMqttPort);  // guarda o ponteiro: buffer estatico
   mqtt.setCallback(mqttCallback);
   mqtt.setKeepAlive(30);
-  mqtt.setSocketTimeout(10);
+  mqtt.setSocketTimeout(4);  // busy-wait do CONNACK nao faminta o idle/TWDT
   mqtt.setBufferSize(1280);
 
   BaseType_t ledOk = xTaskCreatePinnedToCore(ledTask, "ledTask", 2048, nullptr, 1, nullptr, 1);
@@ -1779,6 +2378,12 @@ void setup() {
     delay(1000);
     ESP.restart();
   }
+  // Fim do setup: loop/MQTT/display passam a ser cobrados
+  // (MQTT/display so apos o 1o heartbeat; 10 s para armar).
+  wdtBeatSetup();
+  wdtBeatLoop();
+  wdtSetupDoneMs = millis();
+  wdtSetupDone = true;
 }
 
 void loop() {
@@ -1800,5 +2405,6 @@ void loop() {
   }
   serviceBootButtonReset();
   readSensor();
+  wdtBeatLoop();
   vTaskDelay(pdMS_TO_TICKS(2000));
 }

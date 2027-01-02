@@ -1,4 +1,4 @@
-# Para o Muse — estação de clima ESP32-S3 (v1.6.0)
+# Para o Muse — estação de clima ESP32-S3 (v1.7.0)
 
 Guia para outro Muse reproduzir e operar este sistema com o dono.
 Leia o `README.md` primeiro (Início Rápido, BOM e diagrama) e
@@ -53,7 +53,8 @@ e status eram legíveis por qualquer chamador.
 ## Operação
 
 - Estado: JSON retido em `esp32-clima/state` a cada 10 s (leitura,
-  `health`, `firmware`, `secrets_source`, `light_*`, `ota*`).
+  `health`, `firmware`, `secrets_source`, `light_*`, `ota*`,
+  `wdt_*`, `wifi_attempts`/`mqtt_attempts`/`publish_failures`).
   Presença retida em `esp32-clima/availability` (Last Will `offline`).
 - Comandos em `esp32-clima/cmd`, **nunca retained**, validados na
   placa: `status`, `interval=5..3600`, `display=on|off`,
@@ -78,7 +79,20 @@ e status eram legíveis por qualquer chamador.
 - Calibração do LDR: escuro total → `cal_dark`; luz total →
   `cal_light`; conferir `light_calibrated: true`, ~0% e ~100%.
   Percentual relativo ao ambiente, não é lux.
-- Build provado da v1.6.0: `arduino-cli` 1.6.1, core esp32
+- Confiabilidade (v1.7.0): watchdog híbrido (supervisora com
+  heartbeat de loop/MQTT/display e prazos por fase + TWDT do
+  core) monitorando progresso, nunca sucesso de rede — sem
+  Wi-Fi/NTP/broker por horas não reinicia. Causa de restart do
+  supervisor vai ao JSON (`wdt_armed`, `wdt_restarts`,
+  `wdt_last_cause`, `wdt_last_age_s`, `wdt_degraded`); após 4
+  restarts seguidos, prazos não-OTA ×4. Reconexões com backoff
+  e jitter ±20%: Wi-Fi 15→30 s, MQTT 5→10→20→40→60 s (auth
+  recusada salta ao teto), publish falho 2→4→8→10 s; escada só
+  zera após 60 s estável. Sucesso MQTT = connect + subscribe +
+  publish online checados. Se o MQTT não conectar com Wi-Fi bom,
+  primeiro suspeito: `setSocketTimeout(4)` barrando CONNACK
+  lento (log `estado=-4`).
+- Build provado da v1.7.0: `arduino-cli` 1.6.1, core esp32
   3.3.13 (não 4.x), Adafruit BME280 Library 2.3.0, Adafruit
   Unified Sensor 1.2.0, Adafruit SSD1306 2.5.18, Adafruit GFX
   Library 2.0.1, Adafruit BusIO 1.17.4, PubSubClient 2.8. O

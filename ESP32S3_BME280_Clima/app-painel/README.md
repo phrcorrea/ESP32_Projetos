@@ -1,4 +1,4 @@
-# Painel do Clima ESP32 — código do Espaço (v1.6.0)
+# Painel do Clima ESP32 — código do Espaço (v1.7.0)
 
 Código-fonte do painel web (Espaço no Muse) que acompanha a
 estação ESP32-S3 + BME280 + LDR descrita no `../README.md`.
