@@ -9,7 +9,7 @@
 #   pasta_do_sketch = <este diretorio>/ESP32S3_BME280_MQTT
 #   pasta_de_saida  = <este diretorio>/build
 #
-# Versoes provadas da build v1.7.0 (o script imprime as instaladas
+# Versoes provadas da build v1.8.4 (o script imprime as instaladas
 # e avisa se divergirem; divergencia nao bloqueia a compilacao):
 #   arduino-cli 1.6.1 | core esp32:esp32 3.3.13 (nao 4.x)
 #   Adafruit BME280 Library 2.3.0 | Adafruit Unified Sensor 1.2.0
@@ -101,7 +101,7 @@ for spec in "Adafruit BME280 Library|2.3.0" "Adafruit Unified Sensor|1.2.0" \
   fi
 done
 
-WORK_DIR="$(mktemp -d /tmp/clima-build.XXXXXX)"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/clima-build.XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
 BUILD_SKETCH="$WORK_DIR/$SKETCH_NAME"
 mkdir -p "$BUILD_SKETCH" "$OUTPUT_DIR"

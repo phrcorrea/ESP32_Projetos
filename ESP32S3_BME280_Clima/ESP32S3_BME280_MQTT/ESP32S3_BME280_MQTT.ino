@@ -1,5 +1,5 @@
 /*
-  ESP32-S3 + BME280 + OLED SSD1306 + MQTT/TLS - v1.7.0
+  ESP32-S3 + BME280 + OLED SSD1306 + MPU-6050 + MQTT/TLS - v1.8.4
 
   Estacao de clima: le temperatura, umidade e pressao barometrica
   do BME280 por I2C e publica o estado retido via MQTT/TLS para
@@ -12,6 +12,7 @@
                               status | interval=5..3600 | display=on | display=off
                               light=cal_dark | light=cal_light | light=cal_reset
                               night=auto | night=on | night=off
+                              motion=calibrate
                               ota=<url-https>|<sha256-hex-64>
 
   OTA: baixa o .bin por HTTPS e grava na particao inativa, mas
@@ -99,6 +100,55 @@
   no estado: wifi_attempts, mqtt_attempts, publish_failures.
   Nada muda em topicos, comandos, OLED, noturno ou OTA.
 
+  Movimento (v1.8.0): MPU-6050 opcional no mesmo I2C (0x68,
+  AD0 em GND; INT no GPIO5 reservado, amostragem por polling a
+  200 Hz em tarefa propria -- ISR nao evitaria a leitura I2C).
+  Registradores diretos via Wire, sem biblioteca nova: accel
+  +-2 g, gyro +-250 graus/s, DLPF 94/98 Hz, temperatura interna do
+  chip. Publica mpu_ok, accel, gyro CORRIGIDO do bias de
+  repouso (estimado so com o acelerometro em repouso; ver
+  motion_detector.h), mpu_temp_c (interna, nunca ambiente),
+  tilt_deg vs baseline, motion_state/evento e contadores
+  (motion_baseline_count so anda ao aplicar baseline nova e
+  motion_calibrate_fail_count so ao recusar/expirar calibracao
+  pedida: confirmacao honesta p/ o painel; todos zeram no
+  boot); evento forca publicacao imediata. Baseline de
+  orientacao na NVS (namespace "clima-mpu"): auto-calibra apos
+  3 s parado so se nao houver baseline salvo; motion=calibrate
+  recalibra no proximo repouso de 1 s (prazo 10 s). Dois toques
+  na protoboard alternam a pagina do OLED em ciclo (clima ->
+  cubo 3D wireframe -> nivel de bolha/barras -> clima),
+  acordando em brilho normal por ~30 s mesmo no noturno ou com
+  display=off manual; dois toques de novo avancam e renovam a
+  janela, e ao expirar volta ao clima restaurando
+  brilho/dim/off anteriores. Cubo/nivel usam pitch/roll do
+  acelerometro filtrado; yaw e omitido (sem magnetometro
+  deriva). Um toque so e vibracao continua nao acordam.
+  Sensibilidade (v1.8.3/v1.8.4): apos o 2o teste real
+  ("ainda dificeis"), DLPF 44->94/98 Hz e polling 100->200 Hz
+  p/ nao achatar o pico, limiar 0,11 g, intervalo 120..1000
+  ms, duracao <=450 ms, jerk de subida >=2,8 g/s e direcao do
+  pico parecida nos dois toques. No 3o teste (Serial
+  2027-01-01 23:35) o toque real foi forte (0,38-0,39 g, jerk
+  97-169 g/s) mas o ringing de ~700 ms fundia toque+cauda e
+  rejeitava por duracao: a v1.8.4 fecha o candidato pelo vale
+  pos-pico, usa vale relativo como pausa e ignora a cauda
+  fraca sem apagar a sequencia (ver motion_detector.h).
+  Candidato a toque
+  >=0,08 g loga no Serial amp/jerk/duracao/intervalo/motivo
+  (throttle 500 ms). Janela das paginas 15->30 s.
+  Identidade (v1.8.1): WHO_AM_I 0x68 (genuino) ou 0x74 (clone
+  compativel documentado; o modulo real responde 0x74) -- e so
+  vira mpu_ok=true se a mediana de |a| pos-init ficar em
+  0,5..1,5 g (trava contra clone de escala/mapa diferente).
+  Sensor ausente/falhando: mpu_ok=false, motion_state=absent,
+  accel/gyro/temp/tilt zerados no JSON sempre, estacao segue
+  normal e tenta re-detectar a cada 5 s. Serial: linha
+  [MPU6050] com as 7 medidas a ~1/s (ausente: 1x/30 s).
+  Logica pura em motion_detector.h e oled_pages.h (simulacoes
+  host em testes/). Health nao degrada sem o MPU: ele e
+  opcional, como o OLED.
+
   Display OLED SSD1306 0,96" 128x64 (opcional), no mesmo
   barramento I2C do BME280 (0x3C, com busca em 0x3D): mostra
   temperatura, umidade, pressao e estado Wi-Fi/MQTT. Se o
@@ -153,6 +203,10 @@
 #endif
 
 #include "config.h"
+#include "motion_detector.h"
+#include "oled_pages.h"
+
+struct MotionShared;  // p/ prototipos automaticos do Arduino IDE
 
 // secrets.h e OPCIONAL desde a v1.4.0: sem ele, o build e
 // generico (dummy vazio, sem segredo nenhum) e as credenciais
@@ -187,7 +241,7 @@
 #define MQTT_TOPIC_PREFIX "esp32-clima"
 #endif
 
-#define FIRMWARE_VERSION "1.7.0"
+#define FIRMWARE_VERSION "1.8.4"
 
 // --- Watchdog supervisor (v1.7.0): prazos de heartbeat ---
 // A wdtTask avalia a cada 500 ms; comparacoes com (int32_t)
@@ -197,6 +251,7 @@ static const uint32_t WDT_LOOP_DEADLINE_MS = 30000;
 static const uint32_t WDT_MQTT_DEADLINE_MS = 30000;
 static const uint32_t WDT_MQTT_CONNECT_DEADLINE_MS = 120000;
 static const uint32_t WDT_DISPLAY_DEADLINE_MS = 30000;
+static const uint32_t WDT_MPU_DEADLINE_MS = 10000;  // tarefa a 200 Hz: 10 s e folga larga
 static const uint32_t WDT_START_DEADLINE_MS = 10000;
 static const uint32_t WDT_OTA_STALL_MS = 60000;
 static const uint32_t WDT_OTA_FINALIZE_MS = 60000;
@@ -219,6 +274,7 @@ struct WdtSnapshot;
 struct Backoff;
 enum WdtCause : int;
 enum MqttConnectResult : int;
+static bool timeValid();
 
 static const char MQTT_ROOT_CA[] = R"EOF(
 -----BEGIN CERTIFICATE-----
@@ -270,7 +326,7 @@ struct Reading {
 };
 
 struct Command {
-  uint8_t type;  // 1=status, 2=interval, 3=display, 4=ota, 5=light cal (1=dark, 2=light, 0=reset), 6=night (0=auto, 1=on, 2=off)
+  uint8_t type;  // 1=status, 2=interval, 3=display, 4=ota, 5=light cal (1=dark, 2=light, 0=reset), 6=night (0=auto, 1=on, 2=off), 7=motion calibrate
   int value;
   char url[384];     // somente OTA: URL HTTPS do .bin
   char sha256[65];   // somente OTA: SHA-256 esperado, 64 hex minusculos
@@ -476,6 +532,399 @@ static void applyNightMode(int mode) {  // 0=auto, 1=on, 2=off
                 nightActive ? "sim" : "nao");
 }
 
+
+// --- MPU-6050: movimento (v1.8.0) ---
+// Mesmo I2C do BME280/OLED (SDA GPIO8, SCL GPIO9), endereco 0x68
+// (AD0 em GND), INT no GPIO5 reservado: a amostragem e por
+// polling a 200 Hz em tarefa propria, porque o dado teria de ser
+// lido por I2C de qualquer jeito e ISR + fila so somaria pecas.
+// Registradores diretos via Wire, sem biblioteca nova. Toda
+// transacao passa pelo i2cMutex (timeout curto: amostra perdida
+// e melhor que travar display/sensor) e o timeout padrao do
+// Wire (50 ms) limita cada transacao. A deteccao em si e a
+// logica pura de motion_detector.h; aqui ficam I2C, NVS, Serial
+// e a publicacao do estado compartilhado.
+struct MotionShared {
+  bool ok = false;
+  float ax = 0, ay = 0, az = 0;      // g
+  float gx = 0, gy = 0, gz = 0;      // graus/s
+  float tempC = 0;                   // interna do chip, nao ambiente
+  float tiltDeg = 0;
+  int state = MOTION_ABSENT;
+  int event = MOTION_EV_NONE;
+  uint32_t eventEpoch = 0;
+  uint32_t eventsTotal = 0, movedCount = 0, fallCount = 0, doubleTapCount = 0;
+  uint32_t baselineCount = 0, calibrateFailCount = 0;
+  bool baselineOk = false;
+  float filtAx = 0, filtAy = 0, filtAz = 0;  // EMA p/ cubo/nivel (nao vai ao JSON)
+};
+static MotionShared motionShared;
+static SemaphoreHandle_t motionMutex = nullptr;
+static MotionDetector motionDet;  // dono: mpuTask (setup so semeia baseline)
+static volatile bool motionCalibrateRequest = false;
+// Paginas do OLED por dois toques (clima/cubo/nivel, janela de
+// 30 s em brilho normal mesmo no noturno/display=off). Guardado
+// pelo motionMutex: mpuTask avanca, displayTask le e expira.
+static OledPages oledPages;
+
+static const char *motionStateText(int state) {
+  switch (state) {
+    case MOTION_MOVED: return "moved";
+    case MOTION_TILTED: return "tilted";
+    case MOTION_FALL: return "fall";
+    case MOTION_ABSENT: return "absent";
+    default: return "still";
+  }
+}
+static const char *motionEventText(int event) {
+  switch (event) {
+    case MOTION_EV_MOVED: return "moved";
+    case MOTION_EV_TILTED: return "tilted";
+    case MOTION_EV_FALL: return "fall";
+    case MOTION_EV_DOUBLE_TAP: return "double_tap";
+    default: return "none";
+  }
+}
+
+// Baseline salvo (namespace proprio; sobrevive a OTA e ao reset
+// de credenciais). Chamado no setup, antes da mpuTask existir.
+static void loadMotionBaseline() {
+  Preferences prefs;
+  if (!prefs.begin("clima-mpu", true)) return;
+  bool ok = prefs.getBool("base_ok", false);
+  float x = prefs.getFloat("base_x", 0);
+  float y = prefs.getFloat("base_y", 0);
+  float z = prefs.getFloat("base_z", 1);
+  prefs.end();
+  float m = sqrtf(x * x + y * y + z * z);
+  if (ok && m > 0.8f && m < 1.2f) {
+    motionDet.baseX = x / m; motionDet.baseY = y / m; motionDet.baseZ = z / m;
+    motionDet.baselineOk = true;
+    Serial.printf("[MPU6050] baseline da NVS: x=%.3f y=%.3f z=%.3f\n",
+                  motionDet.baseX, motionDet.baseY, motionDet.baseZ);
+  } else {
+    Serial.println("[MPU6050] sem baseline salvo; auto-calibra apos 3 s parado");
+  }
+}
+
+static void saveMotionBaseline() {
+  Preferences prefs;
+  if (!prefs.begin("clima-mpu", false)) return;
+  prefs.putFloat("base_x", motionDet.baseX);
+  prefs.putFloat("base_y", motionDet.baseY);
+  prefs.putFloat("base_z", motionDet.baseZ);
+  prefs.putBool("base_ok", true);  // marcador por ultimo
+  prefs.end();
+}
+
+// Uma transacao I2C curta sob o mutex compartilhado.
+static bool mpuWriteReg(uint8_t reg, uint8_t value) {
+  if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(50)) != pdTRUE) return false;
+  Wire.beginTransmission(MPU6050_I2C_ADDRESS);
+  Wire.write(reg);
+  Wire.write(value);
+  bool ok = Wire.endTransmission() == 0;
+  xSemaphoreGive(i2cMutex);
+  return ok;
+}
+static bool mpuReadRegs(uint8_t reg, uint8_t *buf, size_t len,
+                        bool *mutexTimeout = nullptr) {
+  if (mutexTimeout) *mutexTimeout = false;
+  if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(20)) != pdTRUE) {
+    // Contencao (ex.: frame do OLED a 400 kHz levando ~23 ms)
+    // nao e sensor sumido: quem chama nao conta como falha.
+    if (mutexTimeout) *mutexTimeout = true;
+    return false;
+  }
+  Wire.beginTransmission(MPU6050_I2C_ADDRESS);
+  Wire.write(reg);
+  bool ok = Wire.endTransmission(false) == 0 &&
+            Wire.requestFrom((uint8_t)MPU6050_I2C_ADDRESS, len) == len;
+  if (ok) {
+    for (size_t i = 0; i < len; i++) buf[i] = (uint8_t)Wire.read();
+  }
+  xSemaphoreGive(i2cMutex);
+  return ok;
+}
+
+// Motivo da recusa do mpuInit, p/ o log dizer a verdade:
+// ausente de verdade x ID desconhecido x sanidade reprovada.
+enum MpuInitFail {
+  MPU_INIT_OK = 0, MPU_INIT_NO_RESPONSE, MPU_INIT_BAD_ID,
+  MPU_INIT_IMPLAUSIBLE
+};
+
+// WHO_AM_I + wake + faixas/DLPF + sanidade. Falso = ausente,
+// clone desconhecido ou leitura implausivel: a estacao segue
+// sem ele e tenta de novo em 5 s. IDs aceitos e faixa de
+// sanidade: ver mpuWhoAmIAccepted/mpuAccelMagnitudePlausible
+// em motion_detector.h (genuino 0x68; clone documentado 0x74,
+// o do modulo real -- v1.8.1).
+static bool mpuInit(uint8_t *whoAmIOut, int *failOut,
+                    float *magnitudeOut) {
+  if (whoAmIOut) *whoAmIOut = 0;
+  if (failOut) *failOut = MPU_INIT_NO_RESPONSE;
+  if (magnitudeOut) *magnitudeOut = 0;
+  uint8_t who = 0;
+  if (!mpuReadRegs(0x75, &who, 1)) return false;  // WHO_AM_I
+  if (whoAmIOut) *whoAmIOut = who;
+  if (!mpuWhoAmIAccepted(who)) {
+    if (failOut) *failOut = MPU_INIT_BAD_ID;
+    return false;
+  }
+  if (!mpuWriteReg(0x6B, 0x80)) return false;  // PWR_MGMT_1: reset
+  vTaskDelay(pdMS_TO_TICKS(100));  // sem segurar o mutex
+  wdtBeatMpu();
+  if (!mpuWriteReg(0x6B, 0x01)) return false;  // acorda, PLL do gyro X
+  vTaskDelay(pdMS_TO_TICKS(10));
+  bool ok = mpuWriteReg(0x19, 4) &&     // SMPLRT_DIV: 1 kHz/5 = 200 Hz
+            mpuWriteReg(0x1A, 2) &&     // CONFIG: DLPF 94/98 Hz (v1.8.3)
+            mpuWriteReg(0x1B, 0x00) &&  // GYRO_CONFIG: +-250 graus/s
+            mpuWriteReg(0x1C, 0x00) &&  // ACCEL_CONFIG: +-2 g
+            mpuWriteReg(0x37, 0x00) &&  // INT_PIN_CFG: push-pull, ativo alto
+            mpuWriteReg(0x38, 0x00);    // INT_ENABLE: polling, sem IRQ
+  if (!ok) return false;
+  // Sanidade: mediana da magnitude de 5 amostras (20 ms entre
+  // elas, sem segurar o mutex) dentro de 0,5..1,5 g. Clone com
+  // escala errada ou leitura zerada nao vira mpu_ok=true; um
+  // tranco isolado nao reprova (mediana), e se a estacao
+  // estiver sendo chacoalhada a re-deteccao em 5 s tenta de
+  // novo ate passar.
+  float mags[5];
+  int got = 0;
+  for (int i = 0; i < 5; i++) {
+    uint8_t raw[14];
+    if (mpuReadRegs(0x3B, raw, sizeof(raw))) {  // ACCEL_XOUT_H..
+      auto be16 = [&](int j) {
+        return (int16_t)(((uint16_t)raw[j] << 8) | raw[j + 1]);
+      };
+      float ax = be16(0) / 16384.0f, ay = be16(2) / 16384.0f,
+            az = be16(4) / 16384.0f;
+      mags[got++] = sqrtf(ax * ax + ay * ay + az * az);
+    }
+    if (i < 4) vTaskDelay(pdMS_TO_TICKS(20));
+  }
+  if (got < 3) return false;  // nem ler direito conseguiu
+  for (int i = 1; i < got; i++) {  // insertion sort, n<=5
+    float v = mags[i];
+    int j = i - 1;
+    while (j >= 0 && mags[j] > v) { mags[j + 1] = mags[j]; j--; }
+    mags[j + 1] = v;
+  }
+  float median = mags[got / 2];
+  if (magnitudeOut) *magnitudeOut = median;
+  if (!mpuAccelMagnitudePlausible(median)) {
+    if (failOut) *failOut = MPU_INIT_IMPLAUSIBLE;
+    return false;
+  }
+  if (failOut) *failOut = MPU_INIT_OK;
+  return true;
+}
+
+static void motionPublishShared(bool ok, const MotionSample *s, float tempC,
+                                bool hasEvent, uint32_t eventEpoch) {
+  if (xSemaphoreTake(motionMutex, pdMS_TO_TICKS(20)) != pdTRUE) return;
+  motionShared.ok = ok;
+  if (ok && s) {
+    motionShared.ax = s->ax; motionShared.ay = s->ay; motionShared.az = s->az;
+    // Gyro publicado e o corrigido do bias, nao o cru do chip.
+    motionShared.gx = motionDet.corrGx;
+    motionShared.gy = motionDet.corrGy;
+    motionShared.gz = motionDet.corrGz;
+    motionShared.tempC = tempC;
+    motionShared.tiltDeg = motionDet.tiltDeg;
+    motionShared.state = motionDet.state;
+    motionShared.filtAx = motionDet.emaX;
+    motionShared.filtAy = motionDet.emaY;
+    motionShared.filtAz = motionDet.emaZ;
+  } else {
+    // Sem sensor: numeros zerados sempre (nao so no boot), para
+    // leitura velha nunca sair como se fosse atual.
+    motionShared.ax = motionShared.ay = motionShared.az = 0;
+    motionShared.gx = motionShared.gy = motionShared.gz = 0;
+    motionShared.tempC = 0;
+    motionShared.tiltDeg = 0;
+    motionShared.filtAx = motionShared.filtAy = motionShared.filtAz = 0;
+    motionShared.state = MOTION_ABSENT;
+  }
+  motionShared.event = motionDet.lastEvent;
+  if (hasEvent) motionShared.eventEpoch = eventEpoch;  // 0 = sem relogio
+  motionShared.eventsTotal = motionDet.eventsTotal;
+  motionShared.movedCount = motionDet.movedCount;
+  motionShared.fallCount = motionDet.fallCount;
+  motionShared.doubleTapCount = motionDet.doubleTapCount;
+  motionShared.baselineCount = motionDet.baselineCount;
+  motionShared.calibrateFailCount = motionDet.calibrateFailCount;
+  motionShared.baselineOk = motionDet.baselineOk;
+  xSemaphoreGive(motionMutex);
+}
+
+static void mpuTask(void *parameter) {
+  (void)parameter;
+  wdtBeatMpu();
+  bool present = false;
+  uint32_t nextRetryMs = 0;      // re-deteccao quando ausente
+  uint32_t lastAbsentLogMs = 0;
+  uint32_t lastSerialMs = 0;     // linha de medidas a ~1/s
+  uint32_t lastTapLogSeq = 0, lastTapLogMs = 0, tapLogsSuppressed = 0;
+  int failStreak = 0;
+  TickType_t lastWake = xTaskGetTickCount();
+
+  for (;;) {
+    wdtBeatMpu();
+    uint32_t now = millis();
+
+    if (motionCalibrateRequest) {
+      motionCalibrateRequest = false;
+      if (present) {
+        motionRequestCalibrate(motionDet, now);
+        Serial.println("[MPU6050] calibracao pedida: deixe a estacao parada por 1 s");
+      } else {
+        motionRefuseCalibrate(motionDet);  // conta p/ o painel confirmar
+        motionPublishShared(false, nullptr, 0, false, 0);
+        Serial.println("[MPU6050] calibracao recusada: sensor ausente (mpu_ok=false)");
+        forcePublish = true;
+      }
+    }
+
+    if (!present) {
+      if ((int32_t)(now - nextRetryMs) >= 0) {
+        uint8_t who = 0;
+        int initFail = MPU_INIT_NO_RESPONSE;
+        float magnitude = 0;
+        present = mpuInit(&who, &initFail, &magnitude);
+        nextRetryMs = millis() + 5000;
+        if (present) {
+          failStreak = 0;
+          motionResetAfterRedetect(motionDet);  // EMA/bias velhos nao valem
+          Serial.printf("[MPU6050] encontrado em I2C 0x%02X (WHO_AM_I=0x%02X "
+                        "aceito%s, |a|=%.2fg, INT=GPIO%d reservado, "
+                        "polling 200 Hz)\n",
+                        MPU6050_I2C_ADDRESS, who,
+                        (who & 0xFE) == 0x74 ? ", clone compativel" : "",
+                        magnitude, MPU6050_INT_PIN);
+          forcePublish = true;
+        } else {
+          motionPublishShared(false, nullptr, 0, false, 0);
+          if (lastAbsentLogMs == 0 || now - lastAbsentLogMs >= 30000) {
+            lastAbsentLogMs = now;
+            if (initFail == MPU_INIT_BAD_ID) {
+              Serial.printf("[MPU6050] ausente (mpu_ok=false): WHO_AM_I=0x%02X "
+                            "inesperado em 0x%02X\n", who, MPU6050_I2C_ADDRESS);
+            } else if (initFail == MPU_INIT_IMPLAUSIBLE) {
+              Serial.printf("[MPU6050] ausente (mpu_ok=false): WHO_AM_I=0x%02X "
+                            "aceito, mas |a|=%.2fg fora de 0,5..1,5g "
+                            "(escala/mapa incompativel?)\n", who, magnitude);
+            } else {
+              Serial.println("[MPU6050] ausente (mpu_ok=false)");
+            }
+          }
+        }
+      }
+      // Espera fatiada: heartbeat fresco e calibrate responsivo.
+      vTaskDelay(pdMS_TO_TICKS(100));
+      lastWake = xTaskGetTickCount();
+      continue;
+    }
+
+    uint8_t raw[14];
+    bool mutexTimeout = false;
+    if (!mpuReadRegs(0x3B, raw, sizeof(raw), &mutexTimeout)) {
+      // Timeout de mutex e contencao, nao falha do sensor.
+      // Falha de verdade: 50 seguidas (0,5 s) = sensor sumiu:
+      // volta ao ciclo de re-deteccao.
+      if (!mutexTimeout && ++failStreak >= 50) {
+        present = false;
+        if (motionDet.calibratePending) {
+          motionRefuseCalibrate(motionDet);  // sumiu no meio: falha contada
+        }
+        nextRetryMs = millis() + 5000;
+        lastAbsentLogMs = 0;
+        motionPublishShared(false, nullptr, 0, false, 0);
+        forcePublish = true;
+        Serial.println("[MPU6050] parou de responder; nova deteccao em 5 s");
+      }
+      vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(5));
+      continue;
+    }
+    failStreak = 0;
+    auto be16 = [&](int i) {
+      return (int16_t)(((uint16_t)raw[i] << 8) | raw[i + 1]);
+    };
+    MotionSample s;
+    s.ax = be16(0) / 16384.0f;   // +-2 g
+    s.ay = be16(2) / 16384.0f;
+    s.az = be16(4) / 16384.0f;
+    float tempC = be16(6) / 340.0f + 36.53f;  // interna do chip
+    s.gx = be16(8) / 131.0f;     // +-250 graus/s
+    s.gy = be16(10) / 131.0f;
+    s.gz = be16(12) / 131.0f;
+
+    int fired = motionStep(motionDet, s, now);
+    if (motionDet.baselineChanged) {
+      saveMotionBaseline();
+      Serial.printf("[MPU6050] baseline calibrado: x=%.3f y=%.3f z=%.3f\n",
+                    motionDet.baseX, motionDet.baseY, motionDet.baseZ);
+      forcePublish = true;
+    }
+    if (motionDet.calibrateFailed) {
+      Serial.println("[MPU6050] calibracao nao feita: estacao nao ficou parada");
+      forcePublish = true;
+    }
+    if (fired) {
+      if (fired & MOTION_BIT_DOUBLE_TAP) {
+        // Avanca a pagina (clima/cubo/nivel) e renova os 30 s
+        // em brilho normal, mesmo no noturno/display=off.
+        int page = OLED_PAGE_CLIMA;
+        if (xSemaphoreTake(motionMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+          oledPagesDoubleTap(oledPages, now);
+          page = oledPages.page;
+          xSemaphoreGive(motionMutex);
+        }
+        Serial.printf("[OLED] dois toques: pagina=%s por 30 s\n",
+                      oledPageName(page));
+      }
+      Serial.printf("[MPU6050] evento=%s estado=%s tilt=%.1f graus\n",
+                    motionEventText(motionDet.lastEvent),
+                    motionStateText(motionDet.state), motionDet.tiltDeg);
+      forcePublish = true;  // respeita o backoff de publish existente
+    }
+    // Candidato a toque (v1.8.4): amp/jerk/motivo no Serial,
+    // no maximo 1 linha a cada 500 ms (vibracao nao inunda;
+    // suprimidos sao contados e ditos na proxima linha).
+    if (motionDet.tapLogSeq != lastTapLogSeq) {
+      lastTapLogSeq = motionDet.tapLogSeq;
+      if (now - lastTapLogMs >= 500) {
+        lastTapLogMs = now;
+        Serial.printf("[MPU6050] toque candidato: amp=%.2fg "
+                      "jerk=%.1fg/s dur=%lums intervalo=%lums "
+                      "motivo=%s%s\n",
+                      motionDet.tapLogAmp, motionDet.tapLogJerk,
+                      (unsigned long)motionDet.tapLogDurationMs,
+                      (unsigned long)motionDet.tapLogIntervalMs,
+                      tapLogReasonText(motionDet.tapLogReason),
+                      tapLogsSuppressed ? " (linhas suprimidas antes)" : "");
+        tapLogsSuppressed = 0;
+      } else {
+        tapLogsSuppressed++;
+      }
+    }
+    motionPublishShared(true, &s, tempC, fired != 0,
+                        fired && timeValid() ? (uint32_t)time(nullptr) : 0);
+
+    if (now - lastSerialMs >= 1000) {
+      lastSerialMs = now;
+      Serial.printf("[MPU6050] ax=%.2fg ay=%.2fg az=%.2fg "
+                    "gx=%.1f°/s gy=%.1f°/s gz=%.1f°/s temp_chip=%.1f°C "
+                    "estado=%s tilt=%.1f\n",
+                    s.ax, s.ay, s.az, motionDet.corrGx, motionDet.corrGy,
+                    motionDet.corrGz, tempC,
+                    motionStateText(motionDet.state), motionDet.tiltDeg);
+    }
+    vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(5));  // 200 Hz
+  }
+}
+
 // LED RGB da placa (GPIO48 nas DevKit ESP32-S3), controlado por
 // tarefa propria para nunca bloquear MQTT/Wi-Fi:
 // - sem Wi-Fi: pisca vermelho;
@@ -530,7 +979,8 @@ static void setOtaError(const char *text) {
 enum WdtCause : int {
   WDT_NONE = 0, WDT_SETUP, WDT_LOOP, WDT_MQTT, WDT_MQTT_CONNECT,
   WDT_DISPLAY, WDT_OTA_PRE, WDT_OTA_STALL, WDT_OTA_DEADLINE,
-  WDT_OTA_FINALIZE, WDT_MQTT_START, WDT_DISPLAY_START
+  WDT_OTA_FINALIZE, WDT_MQTT_START, WDT_DISPLAY_START,
+  WDT_MPU, WDT_MPU_START
 };
 enum LoopPhase { LOOP_NORMAL = 0, LOOP_OTA_PRE, LOOP_OTA_DOWNLOAD, LOOP_OTA_FINALIZE };
 enum MqttPhase { MQTT_NORMAL = 0, MQTT_CONNECTING };
@@ -548,6 +998,8 @@ static const char *wdtCauseText(int cause) {
     case WDT_OTA_FINALIZE: return "ota_finalize";
     case WDT_MQTT_START: return "mqtt_start";
     case WDT_DISPLAY_START: return "display_start";
+    case WDT_MPU: return "mpu";
+    case WDT_MPU_START: return "mpu_start";
     default: return "none";
   }
 }
@@ -598,6 +1050,8 @@ static volatile uint32_t wdtMqttBeatMs = 0;
 static volatile bool wdtMqttSeen = false;
 static volatile uint32_t wdtDisplayBeatMs = 0;
 static volatile bool wdtDisplaySeen = false;
+static volatile uint32_t wdtMpuBeatMs = 0;
+static volatile bool wdtMpuSeen = false;
 
 static void wdtBeatSetup() { wdtSetupBeatMs = millis(); }
 static void wdtBeatLoop() { wdtLoopBeatMs = millis(); }
@@ -608,6 +1062,10 @@ static void wdtBeatMqtt() {
 static void wdtBeatDisplay() {
   wdtDisplayBeatMs = millis();
   wdtDisplaySeen = true;
+}
+static void wdtBeatMpu() {
+  wdtMpuBeatMs = millis();
+  wdtMpuSeen = true;
 }
 // Helper da displayTask: bate em todos os caminhos, inclusive
 // nos continues (display off, sem OLED, splash de boot).
@@ -629,6 +1087,8 @@ struct WdtSnapshot {
   bool mqttSeen;
   uint32_t displayBeatMs;
   bool displaySeen;
+  uint32_t mpuBeatMs;
+  bool mpuSeen;
   bool degraded;
 };
 
@@ -704,6 +1164,19 @@ static WdtCause wdtEvaluate(const WdtSnapshot &s, uint32_t *ageMsOut) {
     if (age > WDT_DISPLAY_DEADLINE_MS * mult) {
       if (ageMsOut) *ageMsOut = age;
       return WDT_DISPLAY;
+    }
+  }
+  if (!s.mpuSeen) {
+    uint32_t age = wdtAgeMs(s.nowMs, s.setupDoneMs);
+    if (age > WDT_START_DEADLINE_MS * mult) {
+      if (ageMsOut) *ageMsOut = age;
+      return WDT_MPU_START;
+    }
+  } else {
+    uint32_t age = wdtAgeMs(s.nowMs, s.mpuBeatMs);
+    if (age > WDT_MPU_DEADLINE_MS * mult) {
+      if (ageMsOut) *ageMsOut = age;
+      return WDT_MPU;
     }
   }
   return WDT_NONE;
@@ -804,6 +1277,8 @@ static void wdtTask(void *parameter) {
     snap.mqttSeen = wdtMqttSeen;
     snap.displayBeatMs = wdtDisplayBeatMs;
     snap.displaySeen = wdtDisplaySeen;
+    snap.mpuBeatMs = wdtMpuBeatMs;
+    snap.mpuSeen = wdtMpuSeen;
     snap.degraded = wdtDegraded;
     uint32_t ageMs = 0;
     WdtCause cause = wdtEvaluate(snap, &ageMs);
@@ -1437,6 +1912,8 @@ static void mqttCallback(char *topic, uint8_t *payload, unsigned int length) {
   } else if (strcmp(text, "night=off") == 0) {
     cmd.type = 6;
     cmd.value = 2;
+  } else if (strcmp(text, "motion=calibrate") == 0) {
+    cmd.type = 7;
   } else if (strncmp(text, "interval=", 9) == 0) {
     char *end = nullptr;
     long value = strtol(text + 9, &end, 10);
@@ -1529,6 +2006,46 @@ static bool publishState() {
   else if (readingAgeS > 60) health = "stale";
   else if (!wdtArmed) health = "degraded";  // supervisor sem TWDT
 
+  // Movimento (v1.8.0): campos sempre presentes; com
+  // mpu_ok=false accel/gyro/temp/tilt sao 0 sempre (mesmo se o
+  // sensor parar depois de funcionar) e motion_state e
+  // "absent" -- quem le deve gated pelo mpu_ok, nao pelo numero.
+  // gyro_*_dps e corrigido do bias de repouso. Contadores de
+  // confirmacao: motion_baseline_count so anda ao aplicar
+  // baseline nova; motion_calibrate_fail_count so ao
+  // recusar/expirar calibracao pedida. Todos zeram no boot.
+  MotionShared ms;
+  if (xSemaphoreTake(motionMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    ms = motionShared;
+    xSemaphoreGive(motionMutex);
+  }
+  if (!ms.ok) {  // defesa em profundidade alem do motionPublishShared
+    ms.ax = ms.ay = ms.az = 0;
+    ms.gx = ms.gy = ms.gz = 0;
+    ms.tempC = 0;
+    ms.tiltDeg = 0;
+  }
+  char motionJson[640];
+  snprintf(motionJson, sizeof(motionJson),
+           ",\"mpu_ok\":%s,\"accel_x_g\":%.3f,\"accel_y_g\":%.3f,"
+           "\"accel_z_g\":%.3f,\"gyro_x_dps\":%.1f,\"gyro_y_dps\":%.1f,"
+           "\"gyro_z_dps\":%.1f,\"mpu_temp_c\":%.1f,\"tilt_deg\":%.1f,"
+           "\"motion_state\":\"%s\",\"motion_event\":\"%s\","
+           "\"motion_event_epoch\":%lu,\"motion_events_total\":%lu,"
+           "\"moved_count\":%lu,\"fall_count\":%lu,"
+           "\"double_tap_count\":%lu,\"motion_baseline_ok\":%s,"
+           "\"motion_baseline_count\":%lu,"
+           "\"motion_calibrate_fail_count\":%lu",
+           ms.ok ? "true" : "false", ms.ax, ms.ay, ms.az,
+           ms.gx, ms.gy, ms.gz, ms.tempC, ms.tiltDeg,
+           motionStateText(ms.state), motionEventText(ms.event),
+           (unsigned long)ms.eventEpoch, (unsigned long)ms.eventsTotal,
+           (unsigned long)ms.movedCount, (unsigned long)ms.fallCount,
+           (unsigned long)ms.doubleTapCount,
+           ms.baselineOk ? "true" : "false",
+           (unsigned long)ms.baselineCount,
+           (unsigned long)ms.calibrateFailCount);
+
   char lightJson[128];
   if (r.lightRaw >= 0) {
     snprintf(lightJson, sizeof(lightJson),
@@ -1538,26 +2055,26 @@ static bool publishState() {
     snprintf(lightJson, sizeof(lightJson), ",\"light_calibrated\":false");
   }
 
-  char json[1280];
+  char json[2048];  // campos do MPU-6050 + contadores (v1.8.0)
   int jsonLen = 0;
   if (validReading(r)) {
     jsonLen = snprintf(json, sizeof(json),
       "{\"sensor\":\"BME280\",\"sensor_ok\":true,\"i2c_address\":\"0x%02X\","
       "\"temperature_c\":%.2f,\"humidity_pct\":%.1f,\"pressure_hpa\":%.2f,"
       "\"altitude_m\":%.1f,\"interval_s\":%lu,\"sequence\":%lu,"
-      "\"epoch\":%ld,\"rssi_dbm\":%d,\"uptime_s\":%lu,\"heap_free\":%u,\"chip_temp_c\":%.1f,\"reset_reason\":\"%s\",\"mqtt_reconnects\":%lu,\"wifi_reconnects\":%lu,\"sensor_errors\":%lu,\"wifi_channel\":%d,\"ip\":\"%s\",\"firmware\":\"%s\",\"time_valid\":%s,\"health\":\"%s\",\"reading_age_s\":%lu,\"display_on\":%s,\"night_mode\":\"%s\",\"night_active\":%s,\"secrets_source\":\"%s\",\"wifi_attempts\":%lu,\"mqtt_attempts\":%lu,\"publish_failures\":%lu,\"wdt_armed\":%s,\"wdt_restarts\":%lu,\"wdt_last_cause\":\"%s\",\"wdt_last_age_s\":%lu,\"wdt_degraded\":%s%s%s}",
+      "\"epoch\":%ld,\"rssi_dbm\":%d,\"uptime_s\":%lu,\"heap_free\":%u,\"chip_temp_c\":%.1f,\"reset_reason\":\"%s\",\"mqtt_reconnects\":%lu,\"wifi_reconnects\":%lu,\"sensor_errors\":%lu,\"wifi_channel\":%d,\"ip\":\"%s\",\"firmware\":\"%s\",\"time_valid\":%s,\"health\":\"%s\",\"reading_age_s\":%lu,\"display_on\":%s,\"night_mode\":\"%s\",\"night_active\":%s,\"secrets_source\":\"%s\",\"wifi_attempts\":%lu,\"mqtt_attempts\":%lu,\"publish_failures\":%lu,\"wdt_armed\":%s,\"wdt_restarts\":%lu,\"wdt_last_cause\":\"%s\",\"wdt_last_age_s\":%lu,\"wdt_degraded\":%s%s%s%s}",
       r.i2cAddress, r.temperatureC, r.humidityPct, r.pressureHpa,
       r.altitudeM, (unsigned long)publishIntervalS,
       (unsigned long)r.sequence, (long)r.epoch, WiFi.RSSI(),
-      (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), temperatureRead(), resetReasonText(), (unsigned long)mqttReconnects, (unsigned long)wifiReconnects, (unsigned long)sensorErrors, WiFi.channel(), WiFi.localIP().toString().c_str(), FIRMWARE_VERSION, timeValid() ? "true" : "false", health, (unsigned long)readingAgeS, displayOn ? "true" : "false", nightModeText(), nightActive ? "true" : "false", secretsSource, (unsigned long)wifiAttempts, (unsigned long)mqttAttempts, (unsigned long)publishFailures, wdtArmed ? "true" : "false", (unsigned long)wdtRestarts, wdtCauseText(wdtLastCause), (unsigned long)wdtLastAgeS, wdtDegraded ? "true" : "false", lightJson, otaJson);
+      (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), temperatureRead(), resetReasonText(), (unsigned long)mqttReconnects, (unsigned long)wifiReconnects, (unsigned long)sensorErrors, WiFi.channel(), WiFi.localIP().toString().c_str(), FIRMWARE_VERSION, timeValid() ? "true" : "false", health, (unsigned long)readingAgeS, displayOn ? "true" : "false", nightModeText(), nightActive ? "true" : "false", secretsSource, (unsigned long)wifiAttempts, (unsigned long)mqttAttempts, (unsigned long)publishFailures, wdtArmed ? "true" : "false", (unsigned long)wdtRestarts, wdtCauseText(wdtLastCause), (unsigned long)wdtLastAgeS, wdtDegraded ? "true" : "false", motionJson, lightJson, otaJson);
   } else {
     jsonLen = snprintf(json, sizeof(json),
       "{\"sensor\":\"BME280\",\"sensor_ok\":false,"
       "\"interval_s\":%lu,\"sequence\":%lu,\"epoch\":%ld,"
-      "\"rssi_dbm\":%d,\"uptime_s\":%lu,\"heap_free\":%u,\"chip_temp_c\":%.1f,\"reset_reason\":\"%s\",\"mqtt_reconnects\":%lu,\"wifi_reconnects\":%lu,\"sensor_errors\":%lu,\"wifi_channel\":%d,\"ip\":\"%s\",\"firmware\":\"%s\",\"time_valid\":%s,\"health\":\"degraded\",\"reading_age_s\":%lu,\"display_on\":%s,\"night_mode\":\"%s\",\"night_active\":%s,\"secrets_source\":\"%s\",\"wifi_attempts\":%lu,\"mqtt_attempts\":%lu,\"publish_failures\":%lu,\"wdt_armed\":%s,\"wdt_restarts\":%lu,\"wdt_last_cause\":\"%s\",\"wdt_last_age_s\":%lu,\"wdt_degraded\":%s%s%s}",
+      "\"rssi_dbm\":%d,\"uptime_s\":%lu,\"heap_free\":%u,\"chip_temp_c\":%.1f,\"reset_reason\":\"%s\",\"mqtt_reconnects\":%lu,\"wifi_reconnects\":%lu,\"sensor_errors\":%lu,\"wifi_channel\":%d,\"ip\":\"%s\",\"firmware\":\"%s\",\"time_valid\":%s,\"health\":\"degraded\",\"reading_age_s\":%lu,\"display_on\":%s,\"night_mode\":\"%s\",\"night_active\":%s,\"secrets_source\":\"%s\",\"wifi_attempts\":%lu,\"mqtt_attempts\":%lu,\"publish_failures\":%lu,\"wdt_armed\":%s,\"wdt_restarts\":%lu,\"wdt_last_cause\":\"%s\",\"wdt_last_age_s\":%lu,\"wdt_degraded\":%s%s%s%s}",
       (unsigned long)publishIntervalS, (unsigned long)r.sequence,
       (long)time(nullptr), WiFi.RSSI(),
-      (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), temperatureRead(), resetReasonText(), (unsigned long)mqttReconnects, (unsigned long)wifiReconnects, (unsigned long)sensorErrors, WiFi.channel(), WiFi.localIP().toString().c_str(), FIRMWARE_VERSION, timeValid() ? "true" : "false", (unsigned long)readingAgeS, displayOn ? "true" : "false", nightModeText(), nightActive ? "true" : "false", secretsSource, (unsigned long)wifiAttempts, (unsigned long)mqttAttempts, (unsigned long)publishFailures, wdtArmed ? "true" : "false", (unsigned long)wdtRestarts, wdtCauseText(wdtLastCause), (unsigned long)wdtLastAgeS, wdtDegraded ? "true" : "false", lightJson, otaJson);
+      (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), temperatureRead(), resetReasonText(), (unsigned long)mqttReconnects, (unsigned long)wifiReconnects, (unsigned long)sensorErrors, WiFi.channel(), WiFi.localIP().toString().c_str(), FIRMWARE_VERSION, timeValid() ? "true" : "false", (unsigned long)readingAgeS, displayOn ? "true" : "false", nightModeText(), nightActive ? "true" : "false", secretsSource, (unsigned long)wifiAttempts, (unsigned long)mqttAttempts, (unsigned long)publishFailures, wdtArmed ? "true" : "false", (unsigned long)wdtRestarts, wdtCauseText(wdtLastCause), (unsigned long)wdtLastAgeS, wdtDegraded ? "true" : "false", motionJson, lightJson, otaJson);
   }
 
   if (jsonLen <= 0 || jsonLen >= (int)sizeof(json)) {
@@ -1666,6 +2183,9 @@ static void mqttTask(void *parameter) {
         displayOn = (cmd.value != 0);
         forcePublish = true;
         Serial.printf("[CMD] display=%s\n", displayOn ? "on" : "off");
+      } else if (cmd.type == 7) {
+        motionCalibrateRequest = true;  // a mpuTask executa
+        Serial.println("[CMD] motion=calibrate");
       } else if (cmd.type == 6) {
         applyNightMode(cmd.value);
         forcePublish = true;
@@ -1906,6 +2426,127 @@ static void drawOtaLocked(int progress) {
   oled.display();
 }
 
+
+// Paginas MPU do OLED (v1.8.0), visual da previa aprovada por
+// Paulo em 2027-01-01 (previa-telas-mpu6050.png): cabecalho
+// "MPU6050  CUBO"/"MPU6050  NIVEL", cubo grande com
+// "roll .. pitch .." no rodape, nivel com circulo grande a
+// esquerda e barras ax/ay/az/gx/gy/gz a direita. Desenho so no
+// framebuffer local (sem mutex); quem chama transfere com
+// oled.display() sob o i2cMutex (a biblioteca transfere a
+// 400 kHz, ~23 ms, e restaura 100 kHz depois). Fonte GFX
+// minima e 6x8: rotulos saem maiores que na previa, layout e
+// o mesmo. Selo "NIVELADO" (ou "tilt ..") entra no espaco
+// vazio a direita do cabecalho da pagina nivel.
+static void drawCubePage(const MotionShared &ms) {
+  oled.clearDisplay();
+  oled.setTextColor(SSD1306_WHITE);
+  oled.setTextSize(1);
+  oled.setCursor(0, 0);
+  oled.print("MPU6050  CUBO");
+  if (!ms.ok) {
+    oled.setCursor(31, 26);
+    oled.print("MPU AUSENTE");
+    oled.setCursor(28, 38);
+    oled.print("mpu_ok=false");
+    return;
+  }
+  float pitch = 0, roll = 0;
+  oledPitchRollDeg(ms.filtAx, ms.filtAy, ms.filtAz, &pitch, &roll);
+  float vx[8], vy[8];
+  for (int i = 0; i < 8; i++) oledCubeVertex(i, pitch, roll, &vx[i], &vy[i]);
+  for (int e = 0; e < 12; e++) {
+    int a = OLED_CUBE_EDGES[e][0], b = OLED_CUBE_EDGES[e][1];
+    oled.drawLine((int)lroundf(vx[a]), (int)lroundf(vy[a]),
+                  (int)lroundf(vx[b]), (int)lroundf(vy[b]), SSD1306_WHITE);
+  }
+  for (int i = 0; i < 8; i++) {  // vertices marcados, como na previa
+    oled.fillCircle((int)lroundf(vx[i]), (int)lroundf(vy[i]), 1,
+                    SSD1306_WHITE);
+  }
+  oled.setCursor(0, 56);
+  oled.printf("roll %.1f  pitch %.1f", roll, pitch);
+}
+
+static void drawLevelPage(const MotionShared &ms) {
+  oled.clearDisplay();
+  oled.setTextColor(SSD1306_WHITE);
+  oled.setTextSize(1);
+  oled.setCursor(0, 0);
+  oled.print("MPU6050  NIVEL");
+  if (!ms.ok) {
+    oled.setCursor(31, 26);
+    oled.print("MPU AUSENTE");
+    oled.setCursor(28, 38);
+    oled.print("mpu_ok=false");
+    return;
+  }
+  // Selo no cabecalho: nivelado (tilt <=3 graus vs baseline)
+  // ou o tilt atual quando inclinado.
+  if (ms.baselineOk && ms.tiltDeg <= 3.0f) {
+    oled.fillRect(78, 0, 50, 9, SSD1306_WHITE);
+    oled.setTextColor(SSD1306_BLACK);
+    oled.setCursor(79, 1);
+    oled.print("NIVELADO");
+    oled.setTextColor(SSD1306_WHITE);
+  } else {
+    oled.setCursor(82, 0);
+    oled.printf("tilt %.0f", ms.tiltDeg);
+  }
+  float pitch = 0, roll = 0;
+  oledPitchRollDeg(ms.filtAx, ms.filtAy, ms.filtAz, &pitch, &roll);
+  const int cx = 30, cy = 38, radius = 21;
+  oled.drawCircle(cx, cy, radius, SSD1306_WHITE);
+  oled.drawCircle(cx, cy, 9, SSD1306_WHITE);  // alvo central da previa
+  oled.drawLine(cx - radius, cy, cx + radius, cy, SSD1306_WHITE);
+  oled.drawLine(cx, cy - radius, cx, cy + radius, SSD1306_WHITE);
+  float ox = 0, oy = 0;
+  oledBubbleOffset(pitch, roll, radius - 7, &ox, &oy);  // clamp radial
+  oled.drawCircle(cx + (int)lroundf(ox), cy + (int)lroundf(oy), 6,
+                  SSD1306_WHITE);  // bolha vazada, como na previa
+  // Barras dos 6 eixos com zero central: accel satura em
+  // +-1,5 g, gyro (corrigido) em +-120 graus/s.
+  const char *labels[6] = {"ax", "ay", "az", "gx", "gy", "gz"};
+  const float values[6] = {ms.ax, ms.ay, ms.az, ms.gx, ms.gy, ms.gz};
+  const float scales[6] = {1.5f, 1.5f, 1.5f, 120.0f, 120.0f, 120.0f};
+  const int barX = 86, barW = 40, barCenter = barX + barW / 2;
+  for (int i = 0; i < 6; i++) {
+    int y = 14 + i * 8;
+    oled.setCursor(72, y);
+    oled.print(labels[i]);
+    oled.drawRect(barX, y, barW, 6, SSD1306_WHITE);
+    int px = oledBarPx(values[i], scales[i], barW / 2 - 1);
+    if (px > 0) oled.fillRect(barCenter, y + 1, px, 4, SSD1306_WHITE);
+    if (px < 0) oled.fillRect(barCenter + px, y + 1, -px, 4, SSD1306_WHITE);
+    oled.drawLine(barCenter, y, barCenter, y + 5, SSD1306_WHITE);
+  }
+}
+
+// Assinatura quantizada p/ redesenhar so quando muda o bastante
+// (pitch/roll/tilt de 1 grau, accel de 0,02 g, gyro de 3 dps).
+static uint32_t mpuPageSignature(int page, const MotionShared &ms) {
+  uint32_t sig = 2166136261u ^ (uint32_t)page;
+  auto mix = [&sig](int32_t v) {
+    sig ^= (uint32_t)(v + 100000);
+    sig *= 16777619u;
+  };
+  mix(ms.ok ? 1 : 0);
+  if (!ms.ok) return sig;
+  float pitch = 0, roll = 0;
+  oledPitchRollDeg(ms.filtAx, ms.filtAy, ms.filtAz, &pitch, &roll);
+  mix((int32_t)lroundf(pitch));
+  mix((int32_t)lroundf(roll));
+  mix((int32_t)lroundf(ms.tiltDeg));
+  mix(ms.baselineOk ? 1 : 0);
+  mix((int32_t)lroundf(ms.ax * 50));
+  mix((int32_t)lroundf(ms.ay * 50));
+  mix((int32_t)lroundf(ms.az * 50));
+  mix((int32_t)lroundf(ms.gx / 3));
+  mix((int32_t)lroundf(ms.gy / 3));
+  mix((int32_t)lroundf(ms.gz / 3));
+  return sig;
+}
+
 static void displayTask(void *parameter) {
   (void)parameter;
   wdtBeatDisplay();
@@ -1914,12 +2555,29 @@ static void displayTask(void *parameter) {
   uint32_t lastOledTryMs = 0;
   bool oledPowered = true;
   int appliedDim = -1;  // -1=desconhecido, 0=brilho normal, 1=dim noturno
+  int lastPage = -1;
+  uint32_t lastMpuSig = UINT32_MAX;
+  uint32_t lastMpuDrawMs = 0;
+  OledPages pagesSnap;   // ultimo snapshot (motionMutex)
+  MotionShared msSnap;
 
   for (;;) {
-    // Durante o OTA a tela acende para mostrar o progresso, mesmo
-    // se estava desligada por comando; ao terminar, volta ao
-    // estado pedido (displayOn continua valendo).
-    if (!displayOn && otaState != 1) {
+    // Paginas por dois toques: expira a janela de 30 s aqui
+    // (volta ao clima) e tira o snapshot p/ desenhar. Durante o
+    // OTA a tela acende para mostrar o progresso, mesmo se
+    // estava desligada por comando; dois toques fazem o mesmo
+    // por ~30 s, mesmo no noturno ou com display=off manual;
+    // ao expirar, brilho/dim/off anteriores sao restaurados
+    // pelos blocos abaixo (nunca prende numa pagina MPU).
+    if (xSemaphoreTake(motionMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+      oledPagesTick(oledPages, millis());
+      pagesSnap = oledPages;
+      msSnap = motionShared;
+      xSemaphoreGive(motionMutex);
+    }
+    bool tapWake = oledPagesWakeActive(pagesSnap, millis());
+    int page = tapWake ? pagesSnap.page : OLED_PAGE_CLIMA;
+    if (!displayOn && otaState != 1 && !tapWake) {
       if (oledOk && oledPowered) {
         if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
           oled.ssd1306_command(SSD1306_DISPLAYOFF);
@@ -1927,7 +2585,7 @@ static void displayTask(void *parameter) {
           xSemaphoreGive(i2cMutex);
         }
       }
-      displayDelayBeat(500);
+      displayDelayBeat(100);  // responsivo ao acordar por toques
       continue;
     }
     if (oledOk && !oledPowered) {
@@ -1939,6 +2597,8 @@ static void displayTask(void *parameter) {
       }
       lastSequence = UINT32_MAX;  // forca redesenho ao religar
       lastState = -1;
+      lastPage = -1;
+      lastMpuSig = UINT32_MAX;
     }
     if (!oledOk) {
       if (millis() - lastOledTryMs >= 10000) {
@@ -1950,16 +2610,18 @@ static void displayTask(void *parameter) {
           xSemaphoreGive(i2cMutex);
         }
         lastSequence = UINT32_MAX;  // forca redesenho ao aparecer
+        lastPage = -1;
+        lastMpuSig = UINT32_MAX;
         appliedDim = -1;
       }
-      displayDelayBeat(1000);
+      displayDelayBeat(500);
       continue;
     }
 
     // Brilho do modo noturno: dim minimo no noturno, normal
-    // fora dele e durante o OTA (progresso precisa ser legivel).
+    // fora dele e durante o OTA/janela dos toques (legivel).
     {
-      int wantDim = (nightActive && otaState != 1) ? 1 : 0;
+      int wantDim = (nightActive && otaState != 1 && !tapWake) ? 1 : 0;
       if (wantDim != appliedDim) {
         if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
           oled.dim(wantDim == 1);
@@ -1977,27 +2639,66 @@ static void displayTask(void *parameter) {
       continue;
     }
 
+    if (otaState == 1) {
+      int state = 1000 + (otaProgress >= 0 ? otaProgress : otaDownloadedKb);
+      if (state != lastState) {
+        lastState = state;
+        lastMpuSig = UINT32_MAX;  // framebuffer virou tela de OTA
+        if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+          drawOtaLocked(otaProgress);
+          xSemaphoreGive(i2cMutex);
+        }
+      }
+      displayDelayBeat(200);
+      continue;
+    }
+
+    if (page != OLED_PAGE_CLIMA) {
+      // Paginas MPU: no maximo ~12 fps e so quando a assinatura
+      // quantizada muda. Desenho no framebuffer local sem mutex;
+      // mutex so na transferencia (oled.display(), ~23 ms a
+      // 400 kHz). Heartbeat antes/depois: redesenho nao segura
+      // a tarefa alem disso (prazo do watchdog e 30 s).
+      uint32_t sig = mpuPageSignature(page, msSnap);
+      uint32_t nowMs = millis();
+      if ((sig != lastMpuSig || page != lastPage) &&
+          nowMs - lastMpuDrawMs >= 80) {
+        lastMpuDrawMs = nowMs;
+        wdtBeatDisplay();
+        if (page == OLED_PAGE_CUBO) drawCubePage(msSnap);
+        else drawLevelPage(msSnap);
+        if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+          oled.display();
+          xSemaphoreGive(i2cMutex);
+          lastMpuSig = sig;
+          lastPage = page;
+        }
+        wdtBeatDisplay();
+      }
+      lastSequence = UINT32_MAX;  // clima redesenha ao voltar
+      lastState = -1;
+      displayDelayBeat(50);
+      continue;
+    }
+
     Reading r;
     if (xSemaphoreTake(readingMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
       r = latest;
       xSemaphoreGive(readingMutex);
     }
     bool wifiOk = (WiFi.status() == WL_CONNECTED);
-    int state = (wifiOk ? 2 : 0) | (mqttOnline ? 1 : 0);
-    if (otaState == 1) state = 1000 + (otaProgress >= 0 ? otaProgress : otaDownloadedKb);  // redesenha a cada %/KB
-    if (r.sequence != lastSequence || state != lastState) {
+    int state = (wifiOk ? 2 : 0) | (mqttOnline ? 1 : 0) | (tapWake ? 4 : 0);
+    if (r.sequence != lastSequence || state != lastState ||
+        lastPage != OLED_PAGE_CLIMA) {
       lastSequence = r.sequence;
       lastState = state;
+      lastPage = OLED_PAGE_CLIMA;
       if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
-        if (otaState == 1) {
-          drawOtaLocked(otaProgress);
-        } else {
-          drawOledLocked(r, wifiOk, mqttOnline);
-        }
+        drawOledLocked(r, wifiOk, mqttOnline);  // tela do clima intacta
         xSemaphoreGive(i2cMutex);
       }
     }
-    displayDelayBeat(1000);
+    displayDelayBeat(200);
   }
 }
 
@@ -2307,8 +3008,9 @@ void setup() {
   readingMutex = xSemaphoreCreateMutex();
   i2cMutex = xSemaphoreCreateMutex();
   otaMutex = xSemaphoreCreateMutex();
+  motionMutex = xSemaphoreCreateMutex();
   commandQueue = xQueueCreate(8, sizeof(Command));
-  if (!readingMutex || !i2cMutex || !otaMutex || !commandQueue) {
+  if (!readingMutex || !i2cMutex || !otaMutex || !motionMutex || !commandQueue) {
     Serial.println("[FATAL] falha ao criar recursos FreeRTOS; reiniciando");
     delay(1000);
     ESP.restart();
@@ -2326,11 +3028,13 @@ void setup() {
   wdtBeatSetup();
 
   pinMode(0, INPUT_PULLUP);  // BOOT: segurar 10 s limpa a NVS
+  pinMode(MPU6050_INT_PIN, INPUT);  // INT reservado; amostragem por polling
   pinMode(LDR_ADC_PIN, INPUT);
   analogReadResolution(12);
   analogSetPinAttenuation(LDR_ADC_PIN, ADC_11db);  // faixa ~0..3,1 V
   loadLightCalibration();
   loadNightMode();
+  loadMotionBaseline();
   loadCredentials();
   wdtBeatSetup();
 
@@ -2368,18 +3072,19 @@ void setup() {
   mqtt.setCallback(mqttCallback);
   mqtt.setKeepAlive(30);
   mqtt.setSocketTimeout(4);  // busy-wait do CONNACK nao faminta o idle/TWDT
-  mqtt.setBufferSize(1280);
+  mqtt.setBufferSize(2048);  // JSON com campos do MPU-6050
 
   BaseType_t ledOk = xTaskCreatePinnedToCore(ledTask, "ledTask", 2048, nullptr, 1, nullptr, 1);
   BaseType_t mqttOk = xTaskCreatePinnedToCore(mqttTask, "mqttTask", 12288, nullptr, 2, nullptr, 0);
   BaseType_t displayOk = xTaskCreatePinnedToCore(displayTask, "displayTask", 4096, nullptr, 1, nullptr, 1);
-  if (ledOk != pdPASS || mqttOk != pdPASS || displayOk != pdPASS) {
+  BaseType_t mpuOk = xTaskCreatePinnedToCore(mpuTask, "mpuTask", 6144, nullptr, 2, nullptr, 1);
+  if (ledOk != pdPASS || mqttOk != pdPASS || displayOk != pdPASS || mpuOk != pdPASS) {
     Serial.println("[FATAL] falha ao criar tarefa FreeRTOS; reiniciando");
     delay(1000);
     ESP.restart();
   }
-  // Fim do setup: loop/MQTT/display passam a ser cobrados
-  // (MQTT/display so apos o 1o heartbeat; 10 s para armar).
+  // Fim do setup: loop/MQTT/display/MPU passam a ser cobrados
+  // (tarefas so apos o 1o heartbeat; 10 s para armar).
   wdtBeatSetup();
   wdtBeatLoop();
   wdtSetupDoneMs = millis();

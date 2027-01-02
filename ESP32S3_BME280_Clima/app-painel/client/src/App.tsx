@@ -18,6 +18,22 @@
 // placa estiver na v1.5.0, sem esses campos, o cartão diz que
 // aguarda a v1.6.0 e os botões ficam desabilitados — nunca um
 // estado fingido.
+// Movimento (MPU-6050, firmware v1.8.0, pedido do Paulo em
+// 2027-01-01 para o teste inicial do sensor no I2C 0x68, INT no
+// GPIO5): aba própria ao lado do Clima, com todos os sinais —
+// presença do sensor, estado com selo, aceleração x/y/z,
+// giroscópio x/y/z, inclinação, baseline, último evento e
+// contadores — no mesmo ritmo de atualização do painel e com o
+// botão do dono "Recalibrar baseline" (motion=calibrate, confirma
+// SÓ pelo motion_baseline_count aumentando — republicação sozinha
+// não prova nada; recusa vem pelo motion_calibrate_fail_count).
+// Sensor ausente, placa offline, leitura
+// velha e firmware antigo sem os campos são ditos com todas as
+// letras; sem a v1.8.0 a aba diz que aguarda, sem zeros inventados.
+// Casas decimais: regra do Paulo é uma; a aceleração usa duas
+// porque a gravidade é 1 g e uma mexida leve fica abaixo de 0,1 g
+// (com uma casa o teste inicial não enxergaria a mexida).
+// Giroscópio e inclinação ficam com uma casa, como o resto.
 // Esta tela pede uma nova leitura no ritmo que o servidor devolve
 // (next_retry_ms) e mostra honestamente quando ainda não há leitura,
 // quando a placa está offline ou quando o sensor não respondeu.
@@ -59,12 +75,14 @@ import {
   ChevronLeft,
   ChevronRight,
   CloudRainWind,
+  Crosshair,
   Download,
   Droplets,
   Gauge,
   KeyRound,
   Minus,
   Moon,
+  Move3d,
   Sun,
   Mountain,
   RefreshCw,
@@ -1204,6 +1222,383 @@ function DeltaLabel({
   );
 }
 
+
+// ---- Movimento (MPU-6050, firmware v1.8.0) ----
+
+type Reading = NonNullable<Status["sensor"]>["reading"];
+type MotionState = NonNullable<Reading["motionState"]>;
+type MotionEvent = NonNullable<Reading["motionEvent"]>;
+
+function motionStateLabel(state: MotionState): string {
+  const labels: Record<MotionState, string> = {
+    still: "Parado",
+    moved: "Mexeu",
+    tilted: "Inclinado",
+    fall: "Queda",
+    absent: "Sensor ausente",
+  };
+  return labels[state];
+}
+
+function motionStateColor(state: MotionState): string {
+  if (state === "still") return "var(--ok)";
+  if (state === "fall" || state === "absent") return "var(--danger)";
+  return "var(--accent)";
+}
+
+function motionEventLabel(event: MotionEvent): string {
+  const labels: Record<MotionEvent, string> = {
+    none: "nenhum evento ainda",
+    moved: "mexida",
+    tilted: "inclinação",
+    fall: "queda",
+    double_tap: "dois toques",
+  };
+  return labels[event];
+}
+
+// Valor com sinal explícito para os eixos: +0,02 / −0,98.
+function signed(value: number, digits: number): string {
+  return `${value > 0 ? "+" : value < 0 ? "−" : ""}${fmt(Math.abs(value), digits)}`;
+}
+
+function AxisCell({
+  label,
+  value,
+  unit,
+  digits,
+}: {
+  label: string;
+  value: number | null;
+  unit: string;
+  digits: number;
+}) {
+  return (
+    <div className="rounded-xl bg-[var(--surface-2)] px-3 py-2.5 text-center">
+      <p className="text-[11px] font-bold uppercase tracking-wide text-[var(--dim)]">
+        {label}
+      </p>
+      <p className="num mt-0.5 text-lg font-semibold">
+        {value !== null ? signed(value, digits) : "—"}
+        <span className="ml-1 text-xs font-medium text-[var(--dim)]">
+          {unit}
+        </span>
+      </p>
+    </div>
+  );
+}
+
+function MotionSection({
+  configured,
+  isOwner,
+  reading,
+  availability,
+  stale,
+  readingAgeS,
+  measuredAt,
+  now,
+  calibrating,
+  notice,
+  onCalibrate,
+}: {
+  configured: boolean;
+  isOwner: boolean;
+  reading: Reading | null;
+  availability: "online" | "offline" | null;
+  stale: boolean;
+  readingAgeS: number | null;
+  measuredAt: string | null;
+  now: number;
+  calibrating: boolean;
+  notice: string | null;
+  onCalibrate: () => void;
+}) {
+  const legacy = reading !== null && reading.mpuOk === null;
+  const absent = reading?.mpuOk === false;
+  const present = reading?.mpuOk === true;
+  const badge = !isOwner
+    ? { label: "Só o dono", color: "var(--dim)" }
+    : !reading
+      ? { label: "Sem leitura", color: "var(--dim)" }
+      : legacy
+        ? { label: "Aguardando v1.8.0", color: "var(--dim)" }
+        : absent
+          ? { label: "Sensor ausente", color: "var(--danger)" }
+          : reading.motionState !== null
+            ? {
+                label: motionStateLabel(reading.motionState),
+                color: motionStateColor(reading.motionState),
+              }
+            : { label: "Sensor presente", color: "var(--ok)" };
+  const eventWhen =
+    reading && reading.motionEvent !== null && reading.motionEvent !== "none"
+      ? clockLabel(reading.motionEventEpoch)
+      : null;
+
+  return (
+    <section
+      className="mt-5 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5"
+      aria-label="Movimento da estação (sensor MPU-6050)"
+    >
+      <div className="flex items-center justify-between gap-3">
+        <h2 className="flex items-center gap-2.5 text-base font-bold">
+          <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--surface-2)] text-[var(--accent)]">
+            <Move3d size={18} aria-hidden />
+          </span>
+          Movimento
+        </h2>
+        <span
+          className="rounded-full border border-[var(--border)] px-3 py-1.5 text-sm font-semibold"
+          style={{ color: badge.color }}
+          role="status"
+        >
+          {calibrating ? "Recalibrando…" : badge.label}
+        </span>
+      </div>
+      <p className="mt-2 text-xs text-[var(--dim)]">
+        Sensor MPU-6050 (I2C 0x68, INT no GPIO5) — teste inicial, todos
+        os sinais ao vivo no mesmo ritmo do painel.
+        {reading && (
+          <>
+            {" "}
+            Última leitura {relativeLabel(measuredAt, now)}
+            {stale && readingAgeS !== null
+              ? ` (leitura velha, de há ${readingAgeLabel(readingAgeS)})`
+              : ""}
+            .
+          </>
+        )}
+      </p>
+
+      {!configured && (
+        <p className="mt-4 text-sm leading-relaxed text-[var(--dim)]">
+          A leitura do sensor ainda não está configurada — cole a
+          credencial esp32-clima na aba Clima para o painel ouvir a
+          placa.
+        </p>
+      )}
+      {configured && !isOwner && (
+        <p className="mt-4 text-sm leading-relaxed text-[var(--dim)]">
+          Os sinais de movimento são diagnóstico da placa e ficam só
+          para o dono do painel.
+        </p>
+      )}
+      {configured && isOwner && !reading && (
+        <p className="mt-4 text-sm leading-relaxed text-[var(--dim)]">
+          Ainda sem leitura da placa para saber do sensor de movimento.
+        </p>
+      )}
+
+      {configured && isOwner && reading && (
+        <>
+          {availability === "offline" && (
+            <p
+              role="status"
+              className="mt-4 rounded-xl border border-[var(--border)] px-4 py-3 text-sm leading-relaxed"
+            >
+              Placa <strong>offline</strong> — os sinais abaixo são os
+              da última leitura ({relativeLabel(measuredAt, now)}), não
+              o movimento de agora.
+            </p>
+          )}
+          {availability === "online" && stale && (
+            <p
+              role="status"
+              className="mt-4 rounded-xl border px-4 py-3 text-sm leading-relaxed"
+              style={{ borderColor: "var(--accent)" }}
+            >
+              Leitura velha
+              {readingAgeS !== null
+                ? `, de há ${readingAgeLabel(readingAgeS)}`
+                : ""}{" "}
+              — a placa consta online, mas não publica leitura nova; os
+              sinais abaixo são os últimos recebidos.
+            </p>
+          )}
+          {legacy && (
+            <p className="mt-4 text-sm leading-relaxed text-[var(--dim)]">
+              A placa
+              {reading.firmware ? ` está na v${reading.firmware} e` : ""}{" "}
+              ainda não informa o MPU-6050 — aguardando firmware v1.8.0.
+              Os sinais e o botão liberam quando ela voltar nessa
+              versão; nada aqui é zero inventado.
+            </p>
+          )}
+          {absent && (
+            <p
+              role="status"
+              className="mt-4 rounded-xl border px-4 py-3 text-sm leading-relaxed"
+              style={{ borderColor: "var(--danger)" }}
+            >
+              O MPU-6050 não está respondendo (mpu_ok=false) — sem
+              sinais para mostrar. Confira 3V3, GND, SDA no GPIO8, SCL
+              no GPIO9 (endereço 0x68) e o INT no GPIO5.
+            </p>
+          )}
+
+          {!legacy && (
+            <>
+              <dl className="mt-4 grid grid-cols-2 gap-x-4 gap-y-3 text-sm">
+                <div>
+                  <dt className="text-xs font-semibold uppercase tracking-wide text-[var(--dim)]">
+                    Sensor
+                  </dt>
+                  <dd className="mt-0.5 font-semibold">
+                    {present
+                      ? "MPU-6050 presente"
+                      : "MPU-6050 ausente"}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-xs font-semibold uppercase tracking-wide text-[var(--dim)]">
+                    Baseline
+                  </dt>
+                  <dd className="mt-0.5 font-semibold">
+                    {reading.motionBaselineOk === true
+                      ? "calibrada"
+                      : reading.motionBaselineOk === false
+                        ? "sem calibração"
+                        : "—"}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-xs font-semibold uppercase tracking-wide text-[var(--dim)]">
+                    Inclinação
+                  </dt>
+                  <dd className="num mt-0.5 text-xl font-semibold">
+                    {reading.tiltDeg !== null
+                      ? `${fmt(reading.tiltDeg, 1)}°`
+                      : "—"}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-xs font-semibold uppercase tracking-wide text-[var(--dim)]">
+                    Temperatura do chip do MPU
+                  </dt>
+                  <dd className="num mt-0.5 text-xl font-semibold">
+                    {reading.mpuTempC !== null
+                      ? `${fmt(reading.mpuTempC, 1)} °C`
+                      : "—"}
+                    <span className="block text-xs font-medium text-[var(--dim)]">
+                      interna do chip, não é a do ambiente
+                    </span>
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-xs font-semibold uppercase tracking-wide text-[var(--dim)]">
+                    Calibrações da baseline
+                  </dt>
+                  <dd className="num mt-0.5 text-xl font-semibold">
+                    {reading.motionBaselineCount !== null
+                      ? reading.motionBaselineCount.toLocaleString(
+                          "pt-BR",
+                        )
+                      : "—"}
+                    <span className="block text-xs font-medium text-[var(--dim)]">
+                      {reading.motionCalibrateFailCount !== null
+                        ? `recusas: ${reading.motionCalibrateFailCount.toLocaleString("pt-BR")}`
+                        : "contadores ainda não publicados"}
+                    </span>
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-xs font-semibold uppercase tracking-wide text-[var(--dim)]">
+                    Último evento
+                  </dt>
+                  <dd className="mt-0.5 font-semibold">
+                    {reading.motionEvent !== null
+                      ? motionEventLabel(reading.motionEvent)
+                      : "—"}
+                    {eventWhen && (
+                      <span className="num block text-xs font-medium text-[var(--dim)]">
+                        {eventWhen}
+                      </span>
+                    )}
+                  </dd>
+                </div>
+              </dl>
+
+              {present && reading.motionBaselineOk === false && (
+                <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
+                  A baseline ainda não está calibrada: deixe a estação
+                  parada, na posição normal de uso, e toque
+                  “Recalibrar baseline” sem encostar nela até confirmar.
+                </p>
+              )}
+
+              <h3 className="mt-5 text-xs font-semibold uppercase tracking-wide text-[var(--dim)]">
+                Aceleração (g)
+              </h3>
+              <div className="mt-2 grid grid-cols-3 gap-2">
+                <AxisCell label="X" value={reading.accelXG} unit="g" digits={2} />
+                <AxisCell label="Y" value={reading.accelYG} unit="g" digits={2} />
+                <AxisCell label="Z" value={reading.accelZG} unit="g" digits={2} />
+              </div>
+              <h3 className="mt-4 text-xs font-semibold uppercase tracking-wide text-[var(--dim)]">
+                Giroscópio (°/s)
+              </h3>
+              <div className="mt-2 grid grid-cols-3 gap-2">
+                <AxisCell label="X" value={reading.gyroXDps} unit="°/s" digits={1} />
+                <AxisCell label="Y" value={reading.gyroYDps} unit="°/s" digits={1} />
+                <AxisCell label="Z" value={reading.gyroZDps} unit="°/s" digits={1} />
+              </div>
+
+              <h3 className="mt-5 text-xs font-semibold uppercase tracking-wide text-[var(--dim)]">
+                Eventos desde que a placa ligou
+              </h3>
+              <div className="mt-2 grid grid-cols-4 gap-2 text-center">
+                {(
+                  [
+                    ["Total", reading.motionEventsTotal],
+                    ["Mexidas", reading.movedCount],
+                    ["Quedas", reading.fallCount],
+                    ["Dois toques", reading.doubleTapCount],
+                  ] as const
+                ).map(([label, value]) => (
+                  <div
+                    key={label}
+                    className="rounded-xl bg-[var(--surface-2)] px-2 py-2.5"
+                  >
+                    <p className="num text-lg font-semibold">
+                      {value !== null
+                        ? value.toLocaleString("pt-BR")
+                        : "—"}
+                    </p>
+                    <p className="text-[11px] font-bold uppercase tracking-wide text-[var(--dim)]">
+                      {label}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+
+          <button
+            type="button"
+            disabled={calibrating || legacy}
+            onClick={onCalibrate}
+            className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-3 font-bold text-[var(--on-accent)] disabled:opacity-60"
+          >
+            <Crosshair size={17} aria-hidden />
+            {calibrating ? "Recalibrando…" : "Recalibrar baseline"}
+          </button>
+          <p className="mt-3 text-xs leading-relaxed text-[var(--dim)]">
+            {legacy
+              ? "O botão libera quando a placa voltar na v1.8.0. "
+              : "Deixe a estação totalmente parada, na posição normal de uso, e não encoste nela até a placa confirmar. "}
+            Também dá para pedir por voz: “recalibra o movimento”.
+          </p>
+          {notice && (
+            <p role="status" className="mt-3 text-sm leading-relaxed">
+              {notice}
+            </p>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 export function App() {
   const queryClient = useQueryClient();
   const status = useQuery({
@@ -1215,6 +1610,8 @@ export function App() {
   const configured = data?.live.configured === true;
   const isOwner = data?.live.isOwner === true;
 
+  // Aba ativa: Clima (layout de sempre) ou Movimento (MPU-6050).
+  const [view, setView] = useState<"clima" | "movimento">("clima");
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -1297,6 +1694,28 @@ export function App() {
       ),
     onSettled: () => {
       setNightTarget(null);
+      void queryClient.invalidateQueries({ queryKey: ["climate-status"] });
+    },
+  });
+
+  // Recalibração da baseline do MPU-6050 (firmware v1.8.0): o botão
+  // manda motion=calibrate e espera a placa confirmar pelo
+  // motion_baseline_count aumentando (recusa: fail_count aumenta),
+  // sem otimismo — republicação sozinha nunca confirma. Placa
+  // offline, sensor ausente ou calibração recusada voltam como
+  // erro honesto da ação.
+  const [motionNotice, setMotionNotice] = useState<string | null>(null);
+  const calibrateMotion = useMutation({
+    mutationFn: () => api.calibratemotion({}),
+    onMutate: () => setMotionNotice(null),
+    onSuccess: (result) => setMotionNotice(result.message),
+    onError: (error) =>
+      setMotionNotice(
+        error instanceof Error
+          ? error.message
+          : "O comando de recalibração falhou antes de responder.",
+      ),
+    onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: ["climate-status"] });
     },
   });
@@ -1727,17 +2146,60 @@ export function App() {
         )}
 
         {data && (
+          <nav
+            className="mt-4 grid grid-cols-2 gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)] p-1"
+            aria-label="Abas do painel"
+          >
+            {(
+              [
+                ["clima", "Clima"],
+                ["movimento", "Movimento"],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={view === key}
+                onClick={() => setView(key)}
+                className={`flex items-center justify-center gap-2 rounded-full px-4 py-2.5 text-sm font-bold ${
+                  view === key
+                    ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                    : "text-[var(--dim)]"
+                }`}
+              >
+                {key === "movimento" && <Move3d size={16} aria-hidden />}
+                {label}
+              </button>
+            ))}
+          </nav>
+        )}
+        {data && notice && (
+          <p role="status" className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm">
+            {notice}
+          </p>
+        )}
+        {data && refreshError && (
+          <p role="alert" className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm text-[var(--danger)]">
+            {refreshError}
+          </p>
+        )}
+        {data && view === "movimento" && (
+          <MotionSection
+            configured={configured}
+            isOwner={isOwner}
+            reading={reading}
+            availability={availability}
+            stale={sensorStale}
+            readingAgeS={sensor?.reading_age_s ?? null}
+            measuredAt={sensor?.measured_at ?? sensor?.received_at ?? null}
+            now={now}
+            calibrating={calibrateMotion.isPending}
+            notice={motionNotice}
+            onCalibrate={() => calibrateMotion.mutate()}
+          />
+        )}
+        {data && view === "clima" && (
           <>
-            {notice && (
-              <p role="status" className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm">
-                {notice}
-              </p>
-            )}
-            {refreshError && (
-              <p role="alert" className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm text-[var(--danger)]">
-                {refreshError}
-              </p>
-            )}
 
             {/* Configuração, quando ainda falta a credencial */}
             {!configured && (

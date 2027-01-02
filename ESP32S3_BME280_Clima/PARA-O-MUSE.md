@@ -1,4 +1,4 @@
-# Para o Muse — estação de clima ESP32-S3 (v1.7.0)
+# Para o Muse — estação de clima ESP32-S3 (v1.8.4)
 
 Guia para outro Muse reproduzir e operar este sistema com o dono.
 Leia o `README.md` primeiro (Início Rápido, BOM e diagrama) e
@@ -8,14 +8,14 @@ arquitetura, credenciais, comandos e armadilhas.
 ## Arquitetura
 
 ```text
-ESP32-S3 N16R8 + BME280 (I2C GPIO8/9) + OLED SSD1306 + LDR (GPIO4)
+ESP32-S3 N16R8 + BME280 + MPU-6050 (I2C GPIO8/9) + OLED SSD1306 + LDR (GPIO4)
    │  MQTT/TLS 8883, conecta para fora (sem porta no roteador)
    ▼
 MQTTY (https://mqtty.com) — tópicos esp32-clima/state|availability|cmd
    ▲
 Painel do Clima ESP32 (Espaço no Muse, código em app-painel/)
    lê o estado, grava histórico 1/min (30 dias) + agregados/hora (3 anos),
-   comanda modo noturno, calibração do LDR e OTA (botões) e display só por voz/ação — só dono/agente
+   comanda modo noturno, calibração do LDR e do movimento e OTA (botões) e display só por voz/ação — só dono/agente
 ```
 
 ## Credenciais (nunca pela conversa)
@@ -54,15 +54,18 @@ e status eram legíveis por qualquer chamador.
 
 - Estado: JSON retido em `esp32-clima/state` a cada 10 s (leitura,
   `health`, `firmware`, `secrets_source`, `light_*`, `ota*`,
-  `wdt_*`, `wifi_attempts`/`mqtt_attempts`/`publish_failures`).
+  `wdt_*`, `wifi_attempts`/`mqtt_attempts`/`publish_failures`,
+  movimento `mpu_ok`/aceleração/giroscópio/`mpu_temp_c`/
+  inclinação/estado/eventos/contadores).
   Presença retida em `esp32-clima/availability` (Last Will `offline`).
 - Comandos em `esp32-clima/cmd`, **nunca retained**, validados na
   placa: `status`, `interval=5..3600`, `display=on|off`,
   `light=cal_dark|cal_light|cal_reset`, `night=auto|on|off`,
-  `ota=<url-https>|<sha256-hex-64>`.
+  `ota=<url-https>|<sha256-hex-64>`, `motion=calibrate`.
 - Pelo painel (ações declaradas, só dono/agente): leitura do estado,
   histórico, `setDisplay`, `setNightMode` (auto/on/off),
-  `calibrateLight` (dark/light/reset),
+  `calibrateLight` (dark/light/reset), `calibrateMotion`
+  (recalibra a baseline do MPU; confirmação pelos contadores),
   `updateFirmware(url, sha256, expectedVersion)` com allowlist de
   hosts e confirmação pela versão republicada após o reboot, e
   `exportHistoryPage` para backup completo paginado do histórico
@@ -92,7 +95,7 @@ e status eram legíveis por qualquer chamador.
   publish online checados. Se o MQTT não conectar com Wi-Fi bom,
   primeiro suspeito: `setSocketTimeout(4)` barrando CONNACK
   lento (log `estado=-4`).
-- Build provado da v1.7.0: `arduino-cli` 1.6.1, core esp32
+- Build provado da v1.8.4 (MPU sem biblioteca nova): `arduino-cli` 1.6.1, core esp32
   3.3.13 (não 4.x), Adafruit BME280 Library 2.3.0, Adafruit
   Unified Sensor 1.2.0, Adafruit SSD1306 2.5.18, Adafruit GFX
   Library 2.0.1, Adafruit BusIO 1.17.4, PubSubClient 2.8. O
@@ -120,6 +123,15 @@ e status eram legíveis por qualquer chamador.
   é a mitigação futura. Rollback automático só com
   `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` no bootloader — sem
   prova, o cabo USB é a recuperação.
+- MPU-6050: VCC 3V3, GND, SCL GPIO9, SDA GPIO8, AD0 GND
+  (0x68), INT GPIO5 reservado (polling 200 Hz), XDA/XCL sem
+  conexão. Clone com `WHO_AM_I=0x74` é aceito (v1.8.1) com
+  trava de sanidade; outro ID = ausente, sem derrubar a
+  estação. Dois toques alternam o OLED (clima → cubo 3D →
+  nível de bolha, 30 s/página, acordando no noturno). O Serial
+  `[MPU6050]` traz as 7 medidas + candidatos a toque com
+  motivo — use isso para ajustar limiar com dado, não chute.
+  `mpu_temp_c` é a temperatura interna do chip, nunca ambiente.
 - Não afirme controle sem comando real confirmado na placa
   (estado republicado), e não declare versão nova pronta sem o
   dono ver na telinha de boot (`Painel Clima` + versão).

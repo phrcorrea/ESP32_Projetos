@@ -1,7 +1,7 @@
-# Painel do Clima ESP32 — código do Espaço (v1.7.0)
+# Painel do Clima ESP32 — código do Espaço (v1.8.4)
 
 Código-fonte do painel web (Espaço no Muse) que acompanha a
-estação ESP32-S3 + BME280 + LDR descrita no `../README.md`.
+estação ESP32-S3 + BME280 + LDR + MPU-6050 descrita no `../README.md`.
 
 ## O que faz
 
@@ -34,6 +34,12 @@ estação ESP32-S3 + BME280 + LDR descrita no `../README.md`.
   painel (NDJSON + manifesto com SHA-256). Os pontos brutos de
   calibração do LDR vivem só na NVS da placa e não são
   exportados; o manifesto registra isso.
+- Aba **Movimento** (MPU-6050, só dono): aceleração e
+  giroscópio x/y/z ao vivo, inclinação, estado/evento de
+  movimento, contadores de mexida/queda/dois toques,
+  temperatura interna do chip do MPU (rotulada como tal) e
+  botão **Recalibrar baseline** (ação `calibrateMotion`,
+  confirmação honesta pelos contadores da placa).
 - Saúde da placa recolhível: firmware, `health`, estado do OTA,
   fonte dos segredos, heap, RSSI, reconexões e erros.
 - Frescor honesto: `received_at`/`measured_at` é o instante da

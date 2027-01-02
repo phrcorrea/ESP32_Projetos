@@ -1,5 +1,5 @@
 // Backend MQTT client for the sensor board: reads its retained state
-// and publishes exactly four commands to esp32-clima/cmd, never
+// and publishes exactly five commands to esp32-clima/cmd, never
 // retained — display=on/off (Paulo, 2026-12-30, by voice through
 // Amora and by button in the panel), confirmed through the display_on
 // the board force-publishes after applying it (firmware v1.2.0+);
@@ -13,8 +13,13 @@
 // night=off (Paulo, 2027-01-01: automatic night mode dimming the OLED
 // and silencing the publish LED when the LDR sees darkness, firmware
 // v1.6.0), confirmed through the night_mode / night_active the board
-// force-publishes after applying it. No other command is ever
-// published.
+// force-publishes after applying it; and motion=calibrate (Paulo,
+// 2027-01-01: MPU-6050 on I2C 0x68, INT on GPIO5, firmware v1.8.0 —
+// recalibrates the still/tilt baseline), confirmed ONLY by
+// motion_baseline_count increasing (it moves only when a baseline
+// is applied; motion_calibrate_fail_count increasing means the
+// attempt was refused/expired). No other
+// command is ever published.
 //
 // Why here and not in the browser: the Space iframe could not complete
 // the WSS subscription to broker.mqtty.com:8884 (handshake timed out on
@@ -164,6 +169,46 @@ export const privileged = definePrivilegedContracts({
     // board force-publishes right after applying the command.
     timeoutMs: 30000,
   },
+  sendMotionCommand: {
+    request: z.object({
+      username: z.string().min(1).max(128),
+      password: z.string().min(1).max(256),
+    }),
+    response: z.object({
+      outcome: z.enum([
+        "ok",
+        "sent-unconfirmed",
+        "board-offline",
+        "unsupported-firmware",
+        "sensor-absent",
+        // The board refused/expired this calibration attempt
+        // (motion_calibrate_fail_count increased): station moving
+        // or never still enough. Fast, honest failure — never "ok".
+        "calibration-refused",
+        "auth-error",
+        "no-permission",
+        "network-error",
+        "timeout",
+        "broker-busy",
+      ]),
+      message: z.string().max(600),
+      statePayload: z.string().max(8192).nullable(),
+      availability: z.enum(["online", "offline"]).nullable(),
+      mpuOk: z.boolean().nullable(),
+      motionBaselineOk: z.boolean().nullable(),
+      motionBaselineCount: z.number().int().min(0).nullable(),
+      motionCalibrateFailCount: z.number().int().min(0).nullable(),
+    }),
+    // Retained wait + publish + up to 15s waiting for the board's
+    // calibration counters to move: motion_baseline_count only
+    // increases when a new baseline is actually applied, and
+    // motion_calibrate_fail_count only when an attempt is refused
+    // or expires. A republished state alone proves nothing — a
+    // newer sequence with mpu_ok/motion_baseline_ok=true is true of
+    // every periodic republish, including after a failed attempt
+    // while the station was moving (the verifier hole this fixes).
+    timeoutMs: 35000,
+  },
   sendOtaCommand: {
     request: z.object({
       username: z.string().min(1).max(128),
@@ -306,6 +351,63 @@ function nightModeFromPayload(
 function nightActiveFromPayload(payload: string | null): boolean | null {
   const value = stateField(payload, "night_active");
   return typeof value === "boolean" ? value : null;
+}
+
+// MPU-6050 motion fields (firmware v1.8.0+): mpu_ok says the sensor
+// answered on I2C 0x68; motion_baseline_ok whether the still/tilt
+// baseline is calibrated. Both null on older firmware.
+function mpuOkFromPayload(payload: string | null): boolean | null {
+  const value = stateField(payload, "mpu_ok");
+  return typeof value === "boolean" ? value : null;
+}
+
+function motionBaselineOkFromPayload(
+  payload: string | null,
+): boolean | null {
+  const value = stateField(payload, "motion_baseline_ok");
+  return typeof value === "boolean" ? value : null;
+}
+
+// Calibration counters (firmware with the verifier fix): the board
+// increments motion_baseline_count ONLY when it applies a new
+// baseline, and motion_calibrate_fail_count ONLY when a calibration
+// attempt is refused or expires (station moving / no stillness).
+// They are the only honest confirmation signal for motion=calibrate:
+// sequence, mpu_ok and motion_baseline_ok are all true on any
+// periodic republish, so confirming from them declared success even
+// when the calibration had just failed. Null on firmware that does
+// not publish them (legacy/intermediate) and on malformed values —
+// null can never confirm anything.
+interface MotionCounters {
+  baselineCount: number | null;
+  failCount: number | null;
+}
+
+function motionCounterFromPayload(
+  payload: string | null,
+  field: string,
+): number | null {
+  const value = stateField(payload, field);
+  return typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 0
+    ? value
+    : null;
+}
+
+function motionCountersFromPayload(
+  payload: string | null,
+): MotionCounters {
+  return {
+    baselineCount: motionCounterFromPayload(
+      payload,
+      "motion_baseline_count",
+    ),
+    failCount: motionCounterFromPayload(
+      payload,
+      "motion_calibrate_fail_count",
+    ),
+  };
 }
 
 // ---- WebSocket framing (client side, masked) ----
@@ -853,6 +955,9 @@ type LightResult = z.infer<
 >;
 type NightResult = z.infer<
   (typeof privileged)["sendNightCommand"]["response"]
+>;
+type MotionResult = z.infer<
+  (typeof privileged)["sendMotionCommand"]["response"]
 >;
 
 type CommandVerdict = { outcome: string; message: string };
@@ -1435,6 +1540,143 @@ async function sendNightCommand(args: {
   });
 }
 
+// Verdict for one republished state after motion=calibrate, against
+// the counters captured from the retained state in precheck.
+// Fail-closed, in this order:
+// - failCount increased -> the attempt was refused/expired: fast
+//   honest error, even if the same state also shows a baseline
+//   increase (that increase cannot be attributed to this attempt
+//   with certainty — e.g. a previous attempt applying late while
+//   this one failed — so the owner retries standing still instead
+//   of being told a possibly-false success).
+// - baselineCount increased (and the sensor is present with a valid
+//   baseline in that same state) -> confirmed; this is the ONLY
+//   path to "ok". Sequence/mpu_ok/motion_baseline_ok alone never
+//   confirm: they are true on every periodic republish.
+// - anything else (counters unchanged, decreased after a reboot,
+//   or absent on legacy/intermediate firmware) -> no verdict; the
+//   wait ends in the honest unconfirmed message below.
+function motionCalibrationVerdict(
+  before: MotionCounters,
+  statePayload: string | null,
+): CommandVerdict | null {
+  const after = motionCountersFromPayload(statePayload);
+  if (
+    before.failCount !== null &&
+    after.failCount !== null &&
+    after.failCount > before.failCount
+  ) {
+    return {
+      outcome: "calibration-refused",
+      message:
+        "Calibração recusada — estação em movimento ou sem repouso: a placa contou uma recusa (motion_calibrate_fail_count aumentou) e a nova baseline não foi aplicada. Deixe a estação totalmente parada, na posição normal de uso, sem encostar nela, e peça de novo.",
+    };
+  }
+  if (
+    before.baselineCount !== null &&
+    after.baselineCount !== null &&
+    after.baselineCount > before.baselineCount &&
+    mpuOkFromPayload(statePayload) === true &&
+    motionBaselineOkFromPayload(statePayload) === true
+  ) {
+    return {
+      outcome: "ok",
+      message:
+        "Referência de movimento recalibrada — a placa confirmou (motion_baseline_count aumentou: nova baseline aplicada, sensor presente e baseline válida). A partir de agora, mexida e inclinação são medidas a partir desta posição.",
+    };
+  }
+  return null;
+}
+
+// Timeout without a verdict: say exactly what did not happen, never
+// dress it as success. Counters absent means the firmware cannot
+// prove a calibration either way (legacy/intermediate); counters
+// present but unmoved means no application and no refusal was seen.
+function motionUnconfirmedMessage(
+  before: MotionCounters,
+  statePayload: string | null,
+): string {
+  if (mpuOkFromPayload(statePayload) === null) {
+    return "Comando de recalibração enviado e aceito pelo MQTTY, mas a placa não confirmou: o estado dela ainda não traz os campos do MPU-6050 (firmware anterior à v1.8.0 ignora esse comando). Aguardando a placa voltar na v1.8.0.";
+  }
+  if (mpuOkFromPayload(statePayload) === false) {
+    return "Comando de recalibração enviado, mas o MPU-6050 parou de responder na placa (mpu_ok=false) e a baseline não foi confirmada. Confira a fiação (3V3, GND, SDA GPIO8, SCL GPIO9, INT GPIO5) e peça de novo.";
+  }
+  const after = motionCountersFromPayload(statePayload);
+  if (
+    before.baselineCount === null ||
+    before.failCount === null ||
+    after.baselineCount === null ||
+    after.failCount === null
+  ) {
+    return "Comando de recalibração enviado e aceito pelo MQTTY, mas SEM confirmação: esse firmware ainda não publica motion_baseline_count/motion_calibrate_fail_count, então não há como provar se a baseline foi aplicada — não considere recalibrado. Confira a aba Movimento e, com o firmware que publica os contadores, peça de novo com a estação imóvel.";
+  }
+  if (
+    after.baselineCount > before.baselineCount &&
+    motionBaselineOkFromPayload(statePayload) !== true
+  ) {
+    return `Comando de recalibração enviado e aceito pelo MQTTY, mas SEM confirmação: motion_baseline_count aumentou (${before.baselineCount} → ${after.baselineCount}), porém a placa não mostra baseline válida (motion_baseline_ok=${motionBaselineOkFromPayload(statePayload)}). Confira a aba Movimento e o sensor antes de considerar recalibrado.`;
+  }
+  if (motionBaselineOkFromPayload(statePayload) === false) {
+    return `Comando de recalibração enviado e aceito pelo MQTTY, mas a placa ainda mostra a baseline inválida e os contadores não mudaram (calibrações ${after.baselineCount}, recusas ${after.failCount}) — sem confirmação. Deixe a estação totalmente parada, na posição normal de uso, e peça de novo sem encostar nela até confirmar.`;
+  }
+  return `Comando de recalibração enviado e aceito pelo MQTTY, mas a placa não confirmou: os contadores não mudaram (calibrações ${after.baselineCount}, recusas ${after.failCount}), então nenhuma baseline nova foi aplicada nem recusada no prazo — não considere recalibrado. Confira a aba Movimento; com a estação imóvel, peça de novo.`;
+}
+
+async function sendMotionCommand(args: {
+  username: string;
+  password: string;
+}): Promise<MotionResult> {
+  // Counters from the retained state, captured in precheck: only an
+  // increase against these values proves anything about THIS
+  // attempt (see motionCalibrationVerdict). Null on firmware
+  // without the counters — the command is still sent (that firmware
+  // does recalibrate), but it can never be confirmed here.
+  let countersBefore: MotionCounters = {
+    baselineCount: null,
+    failCount: null,
+  };
+  return sendBoardCommand<MotionResult>(args, {
+    payload: "motion=calibrate",
+    purpose: "recalibrar a referência de movimento",
+    confirmWaitMs: 15000,
+    precheck: (statePayload) => {
+      countersBefore = motionCountersFromPayload(statePayload);
+      if (statePayload !== null && mpuOkFromPayload(statePayload) === null) {
+        const firmware = stateField(statePayload, "firmware");
+        return {
+          outcome: "unsupported-firmware",
+          message: `A placa está na v${typeof firmware === "string" && firmware ? firmware : "?"} e o estado dela ainda não traz os campos do MPU-6050: esse firmware não tem o sensor de movimento (isso vem com a v1.8.0). O comando não foi enviado — aguardando a placa voltar na v1.8.0.`,
+        };
+      }
+      if (mpuOkFromPayload(statePayload) === false) {
+        return {
+          outcome: "sensor-absent",
+          message:
+            "O MPU-6050 não está respondendo na placa (mpu_ok=false), então não há o que recalibrar e o comando não foi enviado. Confira 3V3, GND, SDA no GPIO8, SCL no GPIO9 (endereço 0x68) e o INT no GPIO5.",
+        };
+      }
+      return null;
+    },
+    evaluate: (statePayload) =>
+      motionCalibrationVerdict(countersBefore, statePayload),
+    unconfirmedMessage: (statePayload) =>
+      motionUnconfirmedMessage(countersBefore, statePayload),
+    makeResult: (outcome, message, statePayload, availability) => ({
+      outcome: outcome as MotionResult["outcome"],
+      message,
+      statePayload,
+      availability,
+      mpuOk: mpuOkFromPayload(statePayload),
+      motionBaselineOk: motionBaselineOkFromPayload(statePayload),
+      motionBaselineCount:
+        motionCountersFromPayload(statePayload).baselineCount,
+      motionCalibrateFailCount:
+        motionCountersFromPayload(statePayload).failCount,
+    }),
+  });
+}
+
 async function sendOtaCommand(args: {
   username: string;
   password: string;
@@ -1543,5 +1785,6 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
   sendDisplayCommand,
   sendLightCommand,
   sendNightCommand,
+  sendMotionCommand,
   sendOtaCommand,
 });

@@ -26,8 +26,14 @@
 // request on 2027-01-01 (automatic night mode when the LDR sees
 // darkness, with buttons in the display card): setNightMode publishes
 // night=auto / night=on / night=off, confirmed through the night_mode
-// / night_active the board republishes (firmware v1.6.0). No other
-// command is published. The password stays server-side and is never
+// / night_active the board republishes (firmware v1.6.0). Fifth
+// exception, at his request on 2027-01-01 (MPU-6050 motion sensor
+// for the initial test, I2C 0x68, INT GPIO5): calibratemotion
+// publishes motion=calibrate, confirmed ONLY by
+// motion_baseline_count increasing (motion_calibrate_fail_count
+// increasing = attempt refused/expired) — never by a mere
+// republish, which is true even after a failed attempt. No
+// other command is published. The password stays server-side and is never
 // returned to the browser. Same one-reader gate as Controle do Rádio:
 // MQTTY refuses connections (code 3) when connects come too fast or
 // device slots fill, so one lease holder connects at a time, starts are
@@ -132,6 +138,54 @@ const readingSchema = z.object({
   // command would be ignored. Owner-only in the status.
   nightMode: z.enum(["auto", "on", "off"]).nullable().default(null),
   nightActive: z.boolean().nullable().default(null),
+  // MPU-6050 motion sensor (firmware v1.8.0+, Paulo 2027-01-01):
+  // mpu_ok is sensor presence on I2C 0x68; accel_*_g and gyro_*_dps
+  // are the live axes, tilt_deg the inclination from the calibrated
+  // baseline, motion_state the current state and motion_event the
+  // last event (with its epoch and the counters since boot).
+  // motion_baseline_ok says the still/tilt baseline is calibrated.
+  // All default to null: firmware before v1.8.0 does not publish
+  // them, and mpu_ok null is how calibratemotion knows the command
+  // would be ignored. Owner-or-agent only in the status.
+  mpuOk: z.boolean().nullable().default(null),
+  accelXG: z.number().min(-16).max(16).nullable().default(null),
+  accelYG: z.number().min(-16).max(16).nullable().default(null),
+  accelZG: z.number().min(-16).max(16).nullable().default(null),
+  gyroXDps: z.number().min(-2000).max(2000).nullable().default(null),
+  gyroYDps: z.number().min(-2000).max(2000).nullable().default(null),
+  gyroZDps: z.number().min(-2000).max(2000).nullable().default(null),
+  tiltDeg: z.number().min(0).max(180).nullable().default(null),
+  motionState: z
+    .enum(["still", "moved", "tilted", "fall", "absent"])
+    .nullable()
+    .default(null),
+  motionEvent: z
+    .enum(["none", "moved", "tilted", "fall", "double_tap"])
+    .nullable()
+    .default(null),
+  motionEventEpoch: z.number().int().min(0).nullable().default(null),
+  motionEventsTotal: z.number().int().min(0).nullable().default(null),
+  movedCount: z.number().int().min(0).nullable().default(null),
+  fallCount: z.number().int().min(0).nullable().default(null),
+  doubleTapCount: z.number().int().min(0).nullable().default(null),
+  motionBaselineOk: z.boolean().nullable().default(null),
+  // Calibration counters: motion_baseline_count moves only when a
+  // baseline is applied, motion_calibrate_fail_count only when an
+  // attempt is refused/expires. They are the confirmation signal
+  // for calibratemotion; null on firmware that does not publish
+  // them, and null never confirms a recalibration.
+  motionBaselineCount: z.number().int().min(0).nullable().default(null),
+  motionCalibrateFailCount: z
+    .number()
+    .int()
+    .min(0)
+    .nullable()
+    .default(null),
+  // Internal die temperature of the MPU-6050 chip itself
+  // (mpu_temp_c, Paulo 2027-01-01) — never ambient temperature.
+  // Null on firmware that does not publish it and while the sensor
+  // is absent; never an invented value.
+  mpuTempC: z.number().min(-40).max(85).nullable().default(null),
 });
 
 // esp_reset_reason_t codes, if the firmware publishes the numeric code
@@ -262,6 +316,116 @@ function parseReadingPayload(payload: string): Reading | null {
         : null,
     nightActive:
       typeof r.night_active === "boolean" ? r.night_active : null,
+    // MPU-6050 fields (v1.8.0+) are clamped instead of rejecting the
+    // whole reading, and unknown enum values become null. When the
+    // sensor is absent (mpu_ok=false) the axes/tilt are not real
+    // measurements, so they are nulled here even if the firmware
+    // publishes zeros — absent never poses as a still 0.00. The
+    // counters, last event and baseline flag stay as published.
+    mpuOk: typeof r.mpu_ok === "boolean" ? r.mpu_ok : null,
+    accelXG:
+      r.mpu_ok === false
+        ? null
+        : (() => {
+            const n = num(r.accel_x_g);
+            return n === null ? null : Math.min(16, Math.max(-16, n));
+          })(),
+    accelYG:
+      r.mpu_ok === false
+        ? null
+        : (() => {
+            const n = num(r.accel_y_g);
+            return n === null ? null : Math.min(16, Math.max(-16, n));
+          })(),
+    accelZG:
+      r.mpu_ok === false
+        ? null
+        : (() => {
+            const n = num(r.accel_z_g);
+            return n === null ? null : Math.min(16, Math.max(-16, n));
+          })(),
+    gyroXDps:
+      r.mpu_ok === false
+        ? null
+        : (() => {
+            const n = num(r.gyro_x_dps);
+            return n === null ? null : Math.min(2000, Math.max(-2000, n));
+          })(),
+    gyroYDps:
+      r.mpu_ok === false
+        ? null
+        : (() => {
+            const n = num(r.gyro_y_dps);
+            return n === null ? null : Math.min(2000, Math.max(-2000, n));
+          })(),
+    gyroZDps:
+      r.mpu_ok === false
+        ? null
+        : (() => {
+            const n = num(r.gyro_z_dps);
+            return n === null ? null : Math.min(2000, Math.max(-2000, n));
+          })(),
+    tiltDeg:
+      r.mpu_ok === false
+        ? null
+        : (() => {
+            const n = num(r.tilt_deg);
+            return n === null ? null : Math.min(180, Math.max(0, n));
+          })(),
+    motionState:
+      r.motion_state === "still" ||
+      r.motion_state === "moved" ||
+      r.motion_state === "tilted" ||
+      r.motion_state === "fall" ||
+      r.motion_state === "absent"
+        ? r.motion_state
+        : null,
+    motionEvent:
+      r.motion_event === "none" ||
+      r.motion_event === "moved" ||
+      r.motion_event === "tilted" ||
+      r.motion_event === "fall" ||
+      r.motion_event === "double_tap"
+        ? r.motion_event
+        : null,
+    motionEventEpoch: clampedInt(
+      r.motion_event_epoch,
+      0,
+      Number.MAX_SAFE_INTEGER,
+    ),
+    motionEventsTotal: clampedInt(
+      r.motion_events_total,
+      0,
+      Number.MAX_SAFE_INTEGER,
+    ),
+    movedCount: clampedInt(r.moved_count, 0, Number.MAX_SAFE_INTEGER),
+    fallCount: clampedInt(r.fall_count, 0, Number.MAX_SAFE_INTEGER),
+    doubleTapCount: clampedInt(
+      r.double_tap_count,
+      0,
+      Number.MAX_SAFE_INTEGER,
+    ),
+    motionBaselineOk:
+      typeof r.motion_baseline_ok === "boolean"
+        ? r.motion_baseline_ok
+        : null,
+    motionBaselineCount: clampedInt(
+      r.motion_baseline_count,
+      0,
+      Number.MAX_SAFE_INTEGER,
+    ),
+    motionCalibrateFailCount: clampedInt(
+      r.motion_calibrate_fail_count,
+      0,
+      Number.MAX_SAFE_INTEGER,
+    ),
+    mpuTempC:
+      r.mpu_ok === false
+        ? null
+        : (() => {
+            const n = num(r.mpu_temp_c);
+            return n === null ? null : Math.min(85, Math.max(-40, n));
+          })(),
   };
   const parsed = readingSchema.safeParse(candidate);
   return parsed.success ? parsed.data : null;
@@ -652,6 +816,25 @@ async function loadStatus(ctx: Ctx) {
                 secretsSource: null,
                 nightMode: null,
                 nightActive: null,
+                mpuOk: null,
+                accelXG: null,
+                accelYG: null,
+                accelZG: null,
+                gyroXDps: null,
+                gyroYDps: null,
+                gyroZDps: null,
+                tiltDeg: null,
+                motionState: null,
+                motionEvent: null,
+                motionEventEpoch: null,
+                motionEventsTotal: null,
+                movedCount: null,
+                fallCount: null,
+                doubleTapCount: null,
+                motionBaselineOk: null,
+                motionBaselineCount: null,
+                motionCalibrateFailCount: null,
+                mpuTempC: null,
               },
           availability: saved?.availability ?? null,
           // received_at is the measurement instant (measured_at, same
@@ -1063,6 +1246,12 @@ type CommandOutcome =
   | "rejected"
   | "already-downloading"
   | "unsupported-firmware"
+  // Motion only: firmware v1.8.0 is running but the MPU-6050 does
+  // not answer (mpu_ok=false), so there is nothing to recalibrate;
+  // or the board refused/expired the calibration attempt
+  // (motion_calibrate_fail_count increased — station moving).
+  | "sensor-absent"
+  | "calibration-refused"
   | "completed";
 
 type PrivilegedCommandResult = {
@@ -1239,6 +1428,7 @@ async function performBoardCommandGated(
     outcome === "board-offline" ||
     outcome === "rejected" ||
     outcome === "already-downloading" ||
+    outcome === "sensor-absent" ||
     outcome === "unsupported-firmware";
   const [reader] = await db
     .select()
@@ -1470,6 +1660,77 @@ async function performNightCommand(
   };
 }
 
+// ---- The MPU-6050 baseline recalibration (Paulo, 2027-01-01) ----
+//
+// Firmware v1.8.0: motion=calibrate on esp32-clima/cmd, never
+// retained. The board re-records the still/tilt baseline from the
+// position it is in when the command lands, so Paulo leaves the
+// station still, in its normal position. Confirmation is ONLY
+// motion_baseline_count increasing against the retained state
+// (motion_calibrate_fail_count increasing = refused/expired, fast
+// honest error); a republished state with a newer sequence and
+// mpu_ok/motion_baseline_ok=true proves nothing — that is true of
+// every periodic republish, including right after a failed attempt
+// while moving. Firmware without the counters can never confirm.
+// A retained state without mpu_ok is firmware before
+// v1.8.0 (command not sent); mpu_ok=false is the sensor not
+// answering on I2C 0x68 (command not sent either) — both said
+// honestly instead of pretending a recalibration happened.
+
+type MotionCommandResult = {
+  ok: boolean;
+  confirmed: boolean;
+  mpuOk: boolean | null;
+  motionBaselineOk: boolean | null;
+  motionBaselineCount: number | null;
+  motionCalibrateFailCount: number | null;
+  status:
+    | "ok"
+    | "sent-unconfirmed"
+    | "board-offline"
+    | "unsupported-firmware"
+    | "sensor-absent"
+    | "calibration-refused"
+    | "auth-error"
+    | "no-permission"
+    | "network-error"
+    | "timeout"
+    | "broker-busy"
+    | "not-configured"
+    | "throttled";
+  message: string;
+  checked_at: string;
+};
+
+async function performMotionCommand(
+  ctx: Ctx,
+): Promise<MotionCommandResult> {
+  const result = await performBoardCommand(ctx, {
+    purpose: "recalibrar a referência de movimento",
+    // The privileged side waits up to ~15s for the calibration
+    // counters to move (baseline applied or attempt refused).
+    leaseExtraMs: 20000,
+    invoke: (config) =>
+      ctx.executePrivileged(privileged.sendMotionCommand, {
+        username: config.username,
+        password: config.password,
+      }),
+  });
+  const status = result.outcome as MotionCommandResult["status"];
+  return {
+    ok: status === "ok" || status === "sent-unconfirmed",
+    confirmed: status === "ok",
+    mpuOk: result.board?.mpuOk ?? null,
+    motionBaselineOk: result.board?.motionBaselineOk ?? null,
+    motionBaselineCount: result.board?.motionBaselineCount ?? null,
+    motionCalibrateFailCount:
+      result.board?.motionCalibrateFailCount ?? null,
+    status,
+    message: result.message,
+    checked_at: result.checkedAt.toISOString(),
+  };
+}
+
 // ---- The firmware OTA trigger (Paulo, 2027-01-01) ----
 //
 // Amora compiles the firmware, hosts the .bin over HTTPS (e.g. a
@@ -1602,8 +1863,16 @@ async function performFirmwareUpdate(
         expectedVersion,
       }),
   });
+  // "sensor-absent"/"calibration-refused" are motion-only and can
+  // never come back from the OTA command; map them defensively so
+  // the union stays exhaustive.
   const status: FirmwareUpdateResult["status"] =
-    result.outcome === "ok" ? "started" : result.outcome;
+    result.outcome === "ok"
+      ? "started"
+      : result.outcome === "sensor-absent" ||
+          result.outcome === "calibration-refused"
+        ? "network-error"
+        : result.outcome;
   return {
     ok: status === "started" || status === "completed",
     started: status === "started" || status === "completed",
@@ -2034,7 +2303,7 @@ const exportHistoryResponse = z.discriminatedUnion("layer", [
 export const Actions = {
   getClimateStatus: defineAction({
     description:
-      "Returns the last real reading from Paulo's ESP32-S3 + BME280 sensor (temperature °C, humidity %, pressure hPa, estimated altitude, online/offline, when it was measured), board health when the firmware publishes it (RSSI, uptime, heap; from firmware v0.2.0 also chip temperature °C, last reset reason, MQTT/Wi-Fi reconnect and sensor error counters, Wi-Fi channel/IP and firmware version — null while the board is on v0.1.0, and owner-or-agent only), recent history for trends and the history buffer summary (minute samples retained 30 days, hourly aggregates retained 3 years; both owner-or-agent only — other callers get an empty history and a zeroed summary), and whether live MQTT reading is configured and healthy. Freshness is explicit and visible to whoever receives the status: sensor.measured_at (and received_at, the same instant) is when the reading was measured, never renewed by re-reading the retained state; sensor.reading_age_s is its real age now and sensor.stale is true when the board reports health=stale or the measurement is over 60s old — if stale is true, say the values are the last ones received and how old they are, even if availability is online. History is sampled once per minute in the background; use getHistory for 1h/12h/24h/7d windows (pannable into the past with endAtMs; 30d/1y/3y also accepted; owner or Paulo's own agent only). For the owner or his agent, when the stored reading is over 5s old this first re-reads the sensor live before answering; other callers never trigger that refresh and get the last stored reading with its real age. Do not share this Space: the current reading remains visible to whoever can call the status. The reading's displayOn says whether the station's OLED display is on (firmware v1.2.0+; null on older firmware) — use setDisplay when Paulo asks to turn the display on or off, by voice or chat. From firmware v1.3.2+/v1.4.0 the reading also carries the OTA and honest-health fields (owner-or-agent only, null on older firmware): ota (idle/downloading/error) with otaProgress (0-100 while downloading) and otaError, health (healthy only with a fresh reading; ota while updating, stale when the measurement is over 60s old, time_unsynced, degraded), readingAgeS (the measurement's real age in seconds), and secretsSource (nvs = credentials stored on the board so a generic secretless .bin is safe to OTA; secrets_h = compiled in; none) — use updateFirmware to trigger an automatic OTA when Paulo asks for a firmware update, and poll this status to follow otaProgress and confirm the board returns on the new firmware version. From firmware v1.5.0 the reading also carries the ambient light from the LDR on GPIO4: lightPct (0-100%, one decimal), lightRaw (ADC 0-4095) and lightCalibrated — while lightCalibrated is false, lightPct is only the raw fraction of the ADC scale, so say it is uncalibrated and never present it as calibrated light; all three are null on older firmware. Use calibrateLight when Paulo asks to calibrate the light (dark/full light) or erase that calibration. From firmware v1.6.0 the reading also carries the automatic night mode (owner-or-agent only): nightMode (auto = enters on its own when the calibrated lightPct stays below 5% for 30s and leaves above 10% for 10s, never entering while the light is uncalibrated; on = forced; off = never) and nightActive (whether night mode is in effect right now — OLED at minimum brightness and the publish LED silenced); both are null on older firmware (firmware before v1.6.0 does not have night mode). Use setNightMode when Paulo asks to change the night mode. Those are the only commands this Space sends. Values are stored and returned raw (full sensor resolution, so averages stay exact), but Paulo decided on 2026-12-30 that everything shown or spoken uses one decimal place only — round temperature, humidity, pressure, altitude, dew point and light percentage to one decimal when reporting them to him.",
+      "Returns the last real reading from Paulo's ESP32-S3 + BME280 sensor (temperature °C, humidity %, pressure hPa, estimated altitude, online/offline, when it was measured), board health when the firmware publishes it (RSSI, uptime, heap; from firmware v0.2.0 also chip temperature °C, last reset reason, MQTT/Wi-Fi reconnect and sensor error counters, Wi-Fi channel/IP and firmware version — null while the board is on v0.1.0, and owner-or-agent only), recent history for trends and the history buffer summary (minute samples retained 30 days, hourly aggregates retained 3 years; both owner-or-agent only — other callers get an empty history and a zeroed summary), and whether live MQTT reading is configured and healthy. Freshness is explicit and visible to whoever receives the status: sensor.measured_at (and received_at, the same instant) is when the reading was measured, never renewed by re-reading the retained state; sensor.reading_age_s is its real age now and sensor.stale is true when the board reports health=stale or the measurement is over 60s old — if stale is true, say the values are the last ones received and how old they are, even if availability is online. History is sampled once per minute in the background; use getHistory for 1h/12h/24h/7d windows (pannable into the past with endAtMs; 30d/1y/3y also accepted; owner or Paulo's own agent only). For the owner or his agent, when the stored reading is over 5s old this first re-reads the sensor live before answering; other callers never trigger that refresh and get the last stored reading with its real age. Do not share this Space: the current reading remains visible to whoever can call the status. The reading's displayOn says whether the station's OLED display is on (firmware v1.2.0+; null on older firmware) — use setDisplay when Paulo asks to turn the display on or off, by voice or chat. From firmware v1.3.2+/v1.4.0 the reading also carries the OTA and honest-health fields (owner-or-agent only, null on older firmware): ota (idle/downloading/error) with otaProgress (0-100 while downloading) and otaError, health (healthy only with a fresh reading; ota while updating, stale when the measurement is over 60s old, time_unsynced, degraded), readingAgeS (the measurement's real age in seconds), and secretsSource (nvs = credentials stored on the board so a generic secretless .bin is safe to OTA; secrets_h = compiled in; none) — use updateFirmware to trigger an automatic OTA when Paulo asks for a firmware update, and poll this status to follow otaProgress and confirm the board returns on the new firmware version. From firmware v1.5.0 the reading also carries the ambient light from the LDR on GPIO4: lightPct (0-100%, one decimal), lightRaw (ADC 0-4095) and lightCalibrated — while lightCalibrated is false, lightPct is only the raw fraction of the ADC scale, so say it is uncalibrated and never present it as calibrated light; all three are null on older firmware. Use calibrateLight when Paulo asks to calibrate the light (dark/full light) or erase that calibration. From firmware v1.6.0 the reading also carries the automatic night mode (owner-or-agent only): nightMode (auto = enters on its own when the calibrated lightPct stays below 5% for 30s and leaves above 10% for 10s, never entering while the light is uncalibrated; on = forced; off = never) and nightActive (whether night mode is in effect right now — OLED at minimum brightness and the publish LED silenced); both are null on older firmware (firmware before v1.6.0 does not have night mode). Use setNightMode when Paulo asks to change the night mode. From firmware v1.8.0 the reading also carries the MPU-6050 motion sensor (owner-or-agent only, I2C 0x68, INT GPIO5): mpuOk (sensor answering), accelXG/accelYG/accelZG in g, gyroXDps/gyroYDps/gyroZDps in degrees per second, tiltDeg (inclination from the calibrated baseline), motionState (still/moved/tilted/fall/absent), motionEvent (none/moved/tilted/fall/double_tap) with motionEventEpoch, the counters motionEventsTotal/movedCount/fallCount/doubleTapCount since boot, motionBaselineOk (still/tilt baseline calibrated), motionBaselineCount (increases only when a baseline is applied) and motionCalibrateFailCount (increases only when a calibration attempt is refused/expires; both null on firmware that does not publish them) and mpuTempC (the MPU-6050 chip's internal die temperature in °C, one decimal when reporting — never present it as ambient temperature); all are null on older firmware, and the axes/tilt/mpuTempC are null while mpuOk is false (absent never reads as zeros). Use calibratemotion when Paulo asks to recalibrate the motion baseline (station still, in its normal position). Those are the only commands this Space sends. Values are stored and returned raw (full sensor resolution, so averages stay exact), but Paulo decided on 2026-12-30 that everything shown or spoken uses one decimal place only — round temperature, humidity, pressure, altitude, dew point and light percentage to one decimal when reporting them to him.",
     request: z.object({}),
     response: statusResponse,
     privileged: [privileged.readSensorState],
@@ -2186,6 +2455,42 @@ export const Actions = {
     async handler(ctx, args): Promise<NightCommandResult> {
       requireOwnerOrAgent(ctx);
       return performNightCommand(ctx, args.mode);
+    },
+  }),
+
+  calibratemotion: defineAction({
+    description:
+      "Recalibrates the MPU-6050 motion baseline on Paulo's ESP32-S3 climate station (firmware v1.8.0+, sensor on I2C 0x68, INT GPIO5) — use this when Paulo asks, by voice or chat, to recalibrate the motion/tilt reference (\"recalibra o movimento\", \"recalibra a referência do sensor de movimento\"). He must leave the station completely still, in its normal position of use, until it confirms. Publishes motion=calibrate to esp32-clima/cmd from the Space backend with the saved esp32-clima credential, never retained, and waits for the board to republish its state. Returns ok/confirmed, the board's mpuOk and motionBaselineOk, and a Portuguese message — relay it honestly: confirmed only when confirmed=true, which requires motion_baseline_count to increase against the retained state — a mere republish (newer sequence, mpu_ok/motion_baseline_ok=true) never confirms, and firmware without the counters returns sent-unconfirmed, never success; status=calibration-refused means motion_calibrate_fail_count increased (station moving or no stillness — relay that the calibration was refused and retry standing still); unsupported-firmware means pre-v1.8.0 and the command was not sent; sensor-absent means the MPU-6050 is not answering (mpu_ok=false) and the command was not sent; board-offline means not sent. Owner or Paulo's own agent only.",
+    request: z.object({}),
+    response: z.object({
+      ok: z.boolean(),
+      confirmed: z.boolean(),
+      mpuOk: z.boolean().nullable(),
+      motionBaselineOk: z.boolean().nullable(),
+      motionBaselineCount: z.number().int().min(0).nullable(),
+      motionCalibrateFailCount: z.number().int().min(0).nullable(),
+      status: z.enum([
+        "ok",
+        "sent-unconfirmed",
+        "board-offline",
+        "unsupported-firmware",
+        "sensor-absent",
+        "calibration-refused",
+        "auth-error",
+        "no-permission",
+        "network-error",
+        "timeout",
+        "broker-busy",
+        "not-configured",
+        "throttled",
+      ]),
+      message: z.string(),
+      checked_at: z.string(),
+    }),
+    privileged: [privileged.sendMotionCommand],
+    async handler(ctx): Promise<MotionCommandResult> {
+      requireOwnerOrAgent(ctx);
+      return performMotionCommand(ctx);
     },
   }),
 

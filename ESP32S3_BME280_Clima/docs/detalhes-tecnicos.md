@@ -1,4 +1,4 @@
-# Detalhes técnicos — estação de clima ESP32-S3 (v1.7.0)
+# Detalhes técnicos — estação de clima ESP32-S3 (v1.8.4)
 
 Detalhes internos para quem vai desenvolver, operar ou contribuir.
 Para montar e usar, comece pelo [`../README.md`](../README.md).
@@ -80,9 +80,9 @@ OTA e ao reset de credenciais), **padrão `auto`**.
   botões de display no painel: ligar/desligar a telinha é só
   por voz/ação (`setDisplay`).
 
-## Versões provadas da build v1.7.0
+## Versões provadas da build v1.8.4
 
-Build de referência (a que gerou o `.bin` v1.7.0 provado na
+Build de referência (a que gerou o `.bin` v1.8.4 provado na
 placa): `arduino-cli` **1.6.1**, core **esp32:esp32 3.3.13**
 (não 4.x) e bibliotecas **Adafruit BME280 Library 2.3.0**,
 **Adafruit Unified Sensor 1.2.0**, **Adafruit SSD1306 2.5.18**,
@@ -131,7 +131,7 @@ Exemplo do JSON publicado em `esp32-clima/state`:
   "heap_free": 201000, "chip_temp_c": 36.9, "reset_reason": "poweron",
   "mqtt_reconnects": 0, "wifi_reconnects": 0, "sensor_errors": 0,
   "wifi_channel": 1, "ip": "192.168.0.10",
-  "firmware": "1.7.0", "time_valid": true, "health": "healthy",
+  "firmware": "1.8.4", "time_valid": true, "health": "healthy",
   "reading_age_s": 2, "display_on": true,
   "night_mode": "auto", "night_active": false,
   "secrets_source": "nvs",
@@ -451,7 +451,51 @@ segredos do binário:
 2. LED: vermelho → verde duas vezes → flash azul a cada 10 s.
 3. Serial mostra Wi-Fi, NTP e `[MQTT] conectado`.
 4. O estado retido aparece no MQTTY e no Painel do Clima, com
-   `"firmware": "1.7.0"` e `"secrets_source": "nvs"` (na boot da
+   `"firmware": "1.8.4"` e `"secrets_source": "nvs"` (na boot da
    migração, `"secrets_h"`; na seguinte, `"nvs"`).
 5. Desligar o Wi-Fi faz o LED voltar ao vermelho; religar repete
    o verde duas vezes e o azul.
+
+
+## Movimento: MPU-6050 (v1.8.0–v1.8.4)
+
+Sensor opcional no mesmo I2C (SDA GPIO8, SCL GPIO9), VCC em
+3V3, AD0 em GND (endereço 0x68), INT no GPIO5 reservado — a
+leitura é por polling a 200 Hz em tarefa FreeRTOS própria, com
+heartbeat no watchdog. Registradores diretos, sem biblioteca
+nova; ausência do módulo não derruba a estação (`mpu_ok=false`,
+números zerados, `health` não degrada).
+
+- **Clone `WHO_AM_I=0x74` (v1.8.1):** módulos vendidos como
+  MPU-6050 nem sempre são o chip genuíno (`0x68`). O firmware
+  aceita `0x68` e `0x74` (bit 0 reservado ignorado) e exige
+  sanidade: mediana de |a| de 5 amostras pós-init entre 0,5 e
+  1,5 g para virar `mpu_ok=true`. Outro ID continua ausente.
+- **Baseline e bias:** baseline de repouso calibrável
+  (`motion=calibrate`, persistida na NVS; botão na aba
+  **Movimento** do painel, confirmação pelos contadores
+  `motion_baseline_count`/`motion_calibrate_fail_count`).
+  Bias do giroscópio aprendido só em repouso; valores
+  publicados já são corrigidos.
+- **Eventos:** mexida, inclinação e queda detectados e
+  contados; estado/último evento/contadores vão no JSON de
+  estado junto com aceleração x/y/z, giroscópio x/y/z,
+  `mpu_temp_c` (temperatura interna do chip — nunca ambiente)
+  e inclinação.
+- **Dois toques (v1.8.2–v1.8.4):** alternam o OLED em ciclo
+  clima → cubo 3D wireframe → nível de bolha/barras, 30 s por
+  página, acordando em brilho normal mesmo no modo noturno ou
+  com `display=off`. O ajuste fino veio de dado real do
+  Serial: DLPF 94/98 Hz + amostragem 200 Hz (v1.8.3), limiar
+  0,11 g, e fechamento do candidato pelo vale pós-pico sem
+  esperar a cauda de ringing da protoboard (~700 ms), com
+  impulso (jerk) aceitando o 2º toque mesmo com direção
+  diferente (v1.8.4). Vibração contínua, ringing sozinho,
+  balanço, mexida e queda não fecham o par (simulações no
+  host, varredura seno sem falso positivo).
+- **Serial:** `[MPU6050] ax=..g ay=..g az=..g gx=..°/s
+  gy=..°/s gz=..°/s temp_chip=..°C estado=.. tilt=..` cerca de
+  1×/s (ausente no máximo 1×/30 s) e linhas de candidato a
+  toque com amplitude, jerk, duração, intervalo e motivo
+  (`aceito_1o`, `aceito_2o_double`, `rejeitado_fraco`,
+  `rejeitado_ringing`, `rejeitado_direcao` etc.).

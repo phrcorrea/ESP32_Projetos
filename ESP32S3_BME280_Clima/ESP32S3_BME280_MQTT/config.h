@@ -30,3 +30,12 @@
 // GPIO5, GPIO6 e GPIO7 (tambem ADC1) servem como alternativa;
 // GPIO13 e ADC2 e conflita com o Wi-Fi: nao usar.
 #define LDR_ADC_PIN 4
+
+// MPU-6050 de movimento (v1.8.0, opcional): mesmo barramento I2C
+// do BME280/OLED (SDA GPIO8, SCL GPIO9), VCC em 3V3, AD0 em GND
+// = endereco 0x68. INT ligado no GPIO5, reservado: a amostragem
+// e por polling a 100 Hz em tarefa propria (ver motion_detector.h
+// e o cabecalho do sketch). Sem o sensor, a estacao segue normal
+// com mpu_ok=false e tenta re-detectar a cada 5 s.
+#define MPU6050_I2C_ADDRESS 0x68
+#define MPU6050_INT_PIN 5
