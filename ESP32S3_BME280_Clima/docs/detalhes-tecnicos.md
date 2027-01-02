@@ -221,6 +221,30 @@ contagens conferidas. Os pontos brutos de calibração do LDR
 publicados no estado, portanto não entram no backup; o
 manifesto registra essa limitação e se a calibração está ativa.
 
+**Não compartilhe este Espaço.** O histórico (`getHistory`,
+`exportHistoryPage`), os diagnósticos da placa e o disparo de
+leitura ao vivo são só do dono e do agente dele; quem não é dono
+recebe no status apenas a leitura atual e o frescor dela
+(`measured_at`/`reading_age_s`/`stale` — leitura velha com placa
+online aparece com selo âmbar "Online · leitura velha" e aviso
+visível, sem esconder os valores), sem histórico, diagnósticos,
+usuário da credencial ou mensagem do leitor. Residual aceito: a
+leitura atual continua visível a quem recebe o status, e
+`recordHistorySample` é aberto por desenho (o agendador de
+1/minuto não tem identidade de dono; ele só tenta gravar a
+amostra do minuto, com as travas de frescor, e devolve
+gravou/motivo/contagem — nenhum valor nem histórico). Cópias
+públicas antigas do painel não têm essas travas: nelas, histórico
+e status eram legíveis por qualquer chamador.
+
+Frescor: `sensor_state.received_at` é o instante da **medição**
+(`epoch` da placa, ou idade reportada), não da última releitura do
+estado retido — reler o retido atualiza payload/disponibilidade,
+mas nunca renova a idade. O status expõe `measured_at`,
+`reading_age_s` (idade real agora) e `stale` (`health="stale"` ou
+idade > 60 s); o banner de offline e o de leitura velha usam
+`measured_at`.
+
 ## Atualização OTA
 
 O firmware pode ser atualizado sem cabo.

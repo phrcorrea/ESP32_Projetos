@@ -282,12 +282,19 @@ function requireOwner(ctx: Ctx) {
 // can point the board at a .bin of their choosing (the SHA-256 proves
 // integrity, not authorship), so it never opens to guests or other
 // collaborators.
-function requireOwnerOrAgent(ctx: Ctx) {
+function isOwnerOrAgent(ctx: Ctx): boolean {
   const viewer = ctx.viewer;
   const isOwnerAgent =
     viewer?.source === "local" && viewer.delegate === "agent";
-  if (!viewer?.isOwner && !isOwnerAgent) {
-    throw new Error("Só o dono do painel pode comandar a placa.");
+  return Boolean(viewer?.isOwner) || isOwnerAgent;
+}
+
+function requireOwnerOrAgent(
+  ctx: Ctx,
+  message = "Só o dono do painel pode comandar a placa.",
+) {
+  if (!isOwnerOrAgent(ctx)) {
+    throw new Error(message);
   }
 }
 
@@ -431,6 +438,94 @@ async function recordSampleIfDue(
   return inserted.length > 0;
 }
 
+// Freshness (audit P1-1, 2027-01-01): sensor_state.received_at is the
+// instant of the MEASUREMENT, not of the last refresh. Re-reading the
+// retained state must never renew it — a board hung without firing the
+// Last Will would otherwise show frozen values as fresh. A reading is
+// stale past 60s (same bound the firmware uses for health="stale").
+const STALE_AFTER_S = 60;
+
+function measuredAtMs(
+  board: Reading,
+  checkedAtMs: number,
+  prev: { reading: Reading; receivedAtMs: number } | null,
+): number {
+  // Board clock (NTP epoch) is the measurement instant when it is
+  // plausible: a real epoch, at most 120s ahead of our clock.
+  if (
+    board.epoch !== null &&
+    board.epoch > 1_000_000_000 &&
+    board.epoch * 1000 <= checkedAtMs + SAMPLE_MAX_EPOCH_AGE_S * 1000
+  ) {
+    return Math.min(board.epoch * 1000, checkedAtMs);
+  }
+  // Same publish as the one already stored (sequence + epoch equal, no
+  // uptime drop that would mean a reboot): keep the stored instant, so
+  // a retained old reading ages instead of renewing.
+  if (
+    prev &&
+    board.sequence !== null &&
+    board.epoch !== null &&
+    prev.reading.sequence === board.sequence &&
+    prev.reading.epoch === board.epoch &&
+    !(
+      board.uptimeS !== null &&
+      prev.reading.uptimeS !== null &&
+      board.uptimeS < prev.reading.uptimeS
+    )
+  ) {
+    return prev.receivedAtMs;
+  }
+  // No usable epoch: the firmware's own measurement age.
+  if (board.readingAgeS !== null) {
+    return checkedAtMs - board.readingAgeS * 1000;
+  }
+  return checkedAtMs;
+}
+
+// The single path that stores a board reading (refresh and command
+// confirmation alike): payload and availability always update, but the
+// stored instant only advances with a genuinely new measurement.
+// History sampling keeps its own freshness traps in recordSampleIfDue.
+async function storeBoardState(
+  ctx: Ctx,
+  board: Reading,
+  availability: "online" | "offline" | null,
+  checkedAt: Date,
+) {
+  const db = ctx.db<typeof schema>();
+  const [saved] = await db
+    .select()
+    .from(schema.sensorState)
+    .where(eq(schema.sensorState.id, 1));
+  let prev: { reading: Reading; receivedAtMs: number } | null = null;
+  if (saved) {
+    try {
+      const parsed = readingSchema.safeParse(JSON.parse(saved.payload));
+      if (parsed.success) {
+        prev = { reading: parsed.data, receivedAtMs: saved.receivedAt.getTime() };
+      }
+    } catch {
+      prev = null;
+    }
+  }
+  const receivedAt = new Date(
+    measuredAtMs(board, checkedAt.getTime(), prev),
+  );
+  const payload = JSON.stringify(board);
+  await db
+    .insert(schema.sensorState)
+    .values({ id: 1, payload, availability, receivedAt })
+    .onConflictDoUpdate({
+      target: schema.sensorState.id,
+      set: { payload, availability, receivedAt },
+    });
+  // History: at most one sampled row per clock minute (unique
+  // sample_minute), 30-day rolling prune inside. Offline boards and
+  // stale retained readings leave an honest gap.
+  await recordSampleIfDue(ctx, board, availability, checkedAt);
+}
+
 async function loadStatus(ctx: Ctx) {
   const db = ctx.db<typeof schema>();
   const [config] = await db
@@ -462,28 +557,58 @@ async function loadStatus(ctx: Ctx) {
       board = null;
     }
   }
-  const historyDesc = await db
-    .select()
-    .from(schema.readings)
-    .orderBy(desc(schema.readings.id))
-    .limit(HISTORY_RETURNED);
-  const [buffer] = await db
-    .select({
-      samples: sql<number>`count(*)`,
-      // Only rows sampled by the 1-per-minute design (legacy rows from
-      // before it have sample_minute NULL and are not counted here).
-      minuteSamples: sql<number>`count(case when ${schema.readings.sampleMinute} is not null then 1 end)`,
-      minuteOldestMs: sql<number | null>`min(case when ${schema.readings.sampleMinute} is not null then ${schema.readings.receivedAt} end)`,
-      oldestMs: sql<number | null>`min(${schema.readings.receivedAt})`,
-      newestMs: sql<number | null>`max(${schema.readings.receivedAt})`,
-    })
-    .from(schema.readings);
-  const [hourlyBuffer] = await db
-    .select({
-      hours: sql<number>`count(*)`,
-      oldestMs: sql<number | null>`min(${schema.hourlyAggregates.hourStart})`,
-    })
-    .from(schema.hourlyAggregates);
+  // Access (audit P1-7, 2027-01-01): history, its summary and the
+  // board diagnostics are for the owner and his own agent only. Anyone
+  // else who can call the status still sees the current reading and
+  // its freshness (measured_at/reading_age_s/stale — freshness is not
+  // a diagnostic), but no history, no diagnostics, no username and no
+  // reader message. Do not share this Space: the current reading
+  // remains visible to whoever receives the status.
+  const ownerOrAgent = isOwnerOrAgent(ctx);
+  const historyDesc = ownerOrAgent
+    ? await db
+        .select()
+        .from(schema.readings)
+        .orderBy(desc(schema.readings.id))
+        .limit(HISTORY_RETURNED)
+    : [];
+  const [buffer] = ownerOrAgent
+    ? await db
+        .select({
+          samples: sql<number>`count(*)`,
+          // Only rows sampled by the 1-per-minute design (legacy rows
+          // from before it have sample_minute NULL and are not counted).
+          minuteSamples: sql<number>`count(case when ${schema.readings.sampleMinute} is not null then 1 end)`,
+          minuteOldestMs: sql<number | null>`min(case when ${schema.readings.sampleMinute} is not null then ${schema.readings.receivedAt} end)`,
+          oldestMs: sql<number | null>`min(${schema.readings.receivedAt})`,
+          newestMs: sql<number | null>`max(${schema.readings.receivedAt})`,
+        })
+        .from(schema.readings)
+    : [undefined];
+  const [hourlyBuffer] = ownerOrAgent
+    ? await db
+        .select({
+          hours: sql<number>`count(*)`,
+          oldestMs: sql<number | null>`min(${schema.hourlyAggregates.hourStart})`,
+        })
+        .from(schema.hourlyAggregates)
+    : [undefined];
+  // Freshness of the stored reading, computed before diagnostics are
+  // nulled for non-owners: received_at is the measurement instant
+  // (see measuredAtMs), so its age now is the reading's real age. The
+  // firmware's readingAgeS is a lower bound that also covers rows
+  // stored before received_at became the measurement instant.
+  const measuredAtMsValue = board && saved ? saved.receivedAt.getTime() : null;
+  const readingAgeS =
+    measuredAtMsValue === null
+      ? null
+      : Math.max(
+          Math.max(0, Math.round((Date.now() - measuredAtMsValue) / 1000)),
+          board?.readingAgeS ?? 0,
+        );
+  const stale =
+    readingAgeS !== null &&
+    (board?.health === "stale" || readingAgeS > STALE_AFTER_S);
   const isOwner = Boolean(ctx.viewer?.isOwner);
   return {
     live: {
@@ -492,7 +617,7 @@ async function loadStatus(ctx: Ctx) {
       // Username only for the owner; the password never leaves the backend.
       username: isOwner ? (config?.username ?? null) : null,
       readingStatus: reading?.status ?? null,
-      readingMessage: reading?.message ?? null,
+      readingMessage: ownerOrAgent ? (reading?.message ?? null) : null,
       readingCheckedAt: reading ? reading.checkedAt.toISOString() : null,
       readingDurationMs: reading?.durationMs ?? null,
       nextRetryAt:
@@ -501,9 +626,9 @@ async function loadStatus(ctx: Ctx) {
     sensor: board
       ? {
           // Board-health diagnostics (RSSI, uptime, heap, chip
-          // temperature, reset reason, counters, channel/IP, firmware)
-          // are owner-only.
-          reading: isOwner
+          // temperature, reset reason, counters, channel/IP, firmware,
+          // OTA/health/night mode) are owner-or-agent only.
+          reading: ownerOrAgent
             ? board
             : {
                 ...board,
@@ -529,7 +654,18 @@ async function loadStatus(ctx: Ctx) {
                 nightActive: null,
               },
           availability: saved?.availability ?? null,
-          received_at: saved ? saved.receivedAt.toISOString() : null,
+          // received_at is the measurement instant (measured_at, same
+          // value); reading_age_s/stale say how old it really is now.
+          received_at:
+            measuredAtMsValue !== null
+              ? new Date(measuredAtMsValue).toISOString()
+              : null,
+          measured_at:
+            measuredAtMsValue !== null
+              ? new Date(measuredAtMsValue).toISOString()
+              : null,
+          reading_age_s: readingAgeS,
+          stale,
         }
       : null,
     history: historyDesc
@@ -596,6 +732,9 @@ const statusResponse = z.object({
       reading: readingSchema,
       availability: z.enum(["online", "offline"]).nullable(),
       received_at: z.string().nullable(),
+      measured_at: z.string().nullable(),
+      reading_age_s: z.number().nullable(),
+      stale: z.boolean(),
     })
     .nullable(),
   history: z.array(
@@ -822,27 +961,7 @@ async function performRefreshGated(
         "A placa publicou uma leitura que o painel não conseguiu interpretar. Se repetir, me avise.";
     }
     if (board) {
-      const payload = JSON.stringify(board);
-      await db
-        .insert(schema.sensorState)
-        .values({
-          id: 1,
-          payload,
-          availability: result.availability,
-          receivedAt: checkedAt,
-        })
-        .onConflictDoUpdate({
-          target: schema.sensorState.id,
-          set: {
-            payload,
-            availability: result.availability,
-            receivedAt: checkedAt,
-          },
-        });
-      // History: at most one sampled row per clock minute (unique
-      // sample_minute), 30-day rolling prune inside. Offline boards and
-      // stale retained readings leave an honest gap.
-      await recordSampleIfDue(ctx, board, result.availability, checkedAt);
+      await storeBoardState(ctx, board, result.availability, checkedAt);
     } else if (result.availability !== null) {
       await db
         .update(schema.sensorState)
@@ -1094,24 +1213,7 @@ async function performBoardCommandGated(
       ? parseReadingPayload(result.statePayload)
       : null;
     if (board) {
-      const payload = JSON.stringify(board);
-      await db
-        .insert(schema.sensorState)
-        .values({
-          id: 1,
-          payload,
-          availability: result.availability,
-          receivedAt: checkedAt,
-        })
-        .onConflictDoUpdate({
-          target: schema.sensorState.id,
-          set: {
-            payload,
-            availability: result.availability,
-            receivedAt: checkedAt,
-          },
-        });
-      await recordSampleIfDue(ctx, board, result.availability, checkedAt);
+      await storeBoardState(ctx, board, result.availability, checkedAt);
     } else if (result.availability !== null) {
       await db
         .update(schema.sensorState)
@@ -1517,14 +1619,13 @@ async function performFirmwareUpdate(
   };
 }
 
-// A stale-state refresh may be triggered by any getClimateStatus caller,
-// deliberately (same reasoning as Controle do Rádio): Amora's action
-// calls do not arrive with a verifiable owner identity, and an
-// owner-only gate would leave her reading a frozen sensor. This grants
-// no new information — the reading is already returned to every caller —
-// and the gate bounds the cost to one short read-only subscription per
-// pacing interval, whoever asks. Saving/deleting the credential and the
-// manual refresh remain owner-only.
+// A stale-state refresh is triggered only for the owner or his own
+// agent (audit P1-7, 2027-01-01): other getClimateStatus callers get
+// the stored reading with its real age/stale flag and never make the
+// backend connect. The every-minute recorder keeps the stored reading
+// fresh regardless, and the status itself is not locked because the
+// offline-alert cron's identity is not proven. Saving/deleting the
+// credential and the manual refresh remain owner-only.
 
 // History periods and chart resolutions. Two layers: minute samples
 // retained 30 days; hourly aggregates retained 3 years. The panel UI
@@ -1933,7 +2034,7 @@ const exportHistoryResponse = z.discriminatedUnion("layer", [
 export const Actions = {
   getClimateStatus: defineAction({
     description:
-      "Returns the last real reading from Paulo's ESP32-S3 + BME280 sensor (temperature °C, humidity %, pressure hPa, estimated altitude, online/offline, when it was received), board health when the firmware publishes it (RSSI, uptime, heap; from firmware v0.2.0 also chip temperature °C, last reset reason, MQTT/Wi-Fi reconnect and sensor error counters, Wi-Fi channel/IP and firmware version — null while the board is on v0.1.0, and owner-only), recent history for trends, the history buffer summary (minute samples retained 30 days, hourly aggregates retained 3 years), and whether live MQTT reading is configured and healthy. History is sampled once per minute in the background; use getHistory for 1h/12h/24h/7d windows (pannable into the past with endAtMs; 30d/1y/3y also accepted). When the stored reading is stale it first re-reads the sensor live, so the answer is never frozen just because the panel screen is closed. The reading's displayOn says whether the station's OLED display is on (firmware v1.2.0+; null on older firmware) — use setDisplay when Paulo asks to turn the display on or off, by voice or chat. From firmware v1.3.2+/v1.4.0 the reading also carries the OTA and honest-health fields (owner-only, null on older firmware): ota (idle/downloading/error) with otaProgress (0-100 while downloading) and otaError, health (healthy only with a fresh reading; ota while updating, stale when the measurement is over 60s old, time_unsynced, degraded), readingAgeS (the measurement's real age in seconds), and secretsSource (nvs = credentials stored on the board so a generic secretless .bin is safe to OTA; secrets_h = compiled in; none) — use updateFirmware to trigger an automatic OTA when Paulo asks for a firmware update, and poll this status to follow otaProgress and confirm the board returns on the new firmware version. From firmware v1.5.0 the reading also carries the ambient light from the LDR on GPIO4: lightPct (0-100%, one decimal), lightRaw (ADC 0-4095) and lightCalibrated — while lightCalibrated is false, lightPct is only the raw fraction of the ADC scale, so say it is uncalibrated and never present it as calibrated light; all three are null on older firmware. Use calibrateLight when Paulo asks to calibrate the light (dark/full light) or erase that calibration. From firmware v1.6.0 the reading also carries the automatic night mode (owner-only): nightMode (auto = enters on its own when the calibrated lightPct stays below 5% for 30s and leaves above 10% for 10s, never entering while the light is uncalibrated; on = forced; off = never) and nightActive (whether night mode is in effect right now — OLED at minimum brightness and the publish LED silenced); both are null on older firmware (firmware before v1.6.0 does not have night mode). Use setNightMode when Paulo asks to change the night mode. Those are the only commands this Space sends. Values are stored and returned raw (full sensor resolution, so averages stay exact), but Paulo decided on 2026-12-30 that everything shown or spoken uses one decimal place only — round temperature, humidity, pressure, altitude, dew point and light percentage to one decimal when reporting them to him.",
+      "Returns the last real reading from Paulo's ESP32-S3 + BME280 sensor (temperature °C, humidity %, pressure hPa, estimated altitude, online/offline, when it was measured), board health when the firmware publishes it (RSSI, uptime, heap; from firmware v0.2.0 also chip temperature °C, last reset reason, MQTT/Wi-Fi reconnect and sensor error counters, Wi-Fi channel/IP and firmware version — null while the board is on v0.1.0, and owner-or-agent only), recent history for trends and the history buffer summary (minute samples retained 30 days, hourly aggregates retained 3 years; both owner-or-agent only — other callers get an empty history and a zeroed summary), and whether live MQTT reading is configured and healthy. Freshness is explicit and visible to whoever receives the status: sensor.measured_at (and received_at, the same instant) is when the reading was measured, never renewed by re-reading the retained state; sensor.reading_age_s is its real age now and sensor.stale is true when the board reports health=stale or the measurement is over 60s old — if stale is true, say the values are the last ones received and how old they are, even if availability is online. History is sampled once per minute in the background; use getHistory for 1h/12h/24h/7d windows (pannable into the past with endAtMs; 30d/1y/3y also accepted; owner or Paulo's own agent only). For the owner or his agent, when the stored reading is over 5s old this first re-reads the sensor live before answering; other callers never trigger that refresh and get the last stored reading with its real age. Do not share this Space: the current reading remains visible to whoever can call the status. The reading's displayOn says whether the station's OLED display is on (firmware v1.2.0+; null on older firmware) — use setDisplay when Paulo asks to turn the display on or off, by voice or chat. From firmware v1.3.2+/v1.4.0 the reading also carries the OTA and honest-health fields (owner-or-agent only, null on older firmware): ota (idle/downloading/error) with otaProgress (0-100 while downloading) and otaError, health (healthy only with a fresh reading; ota while updating, stale when the measurement is over 60s old, time_unsynced, degraded), readingAgeS (the measurement's real age in seconds), and secretsSource (nvs = credentials stored on the board so a generic secretless .bin is safe to OTA; secrets_h = compiled in; none) — use updateFirmware to trigger an automatic OTA when Paulo asks for a firmware update, and poll this status to follow otaProgress and confirm the board returns on the new firmware version. From firmware v1.5.0 the reading also carries the ambient light from the LDR on GPIO4: lightPct (0-100%, one decimal), lightRaw (ADC 0-4095) and lightCalibrated — while lightCalibrated is false, lightPct is only the raw fraction of the ADC scale, so say it is uncalibrated and never present it as calibrated light; all three are null on older firmware. Use calibrateLight when Paulo asks to calibrate the light (dark/full light) or erase that calibration. From firmware v1.6.0 the reading also carries the automatic night mode (owner-or-agent only): nightMode (auto = enters on its own when the calibrated lightPct stays below 5% for 30s and leaves above 10% for 10s, never entering while the light is uncalibrated; on = forced; off = never) and nightActive (whether night mode is in effect right now — OLED at minimum brightness and the publish LED silenced); both are null on older firmware (firmware before v1.6.0 does not have night mode). Use setNightMode when Paulo asks to change the night mode. Those are the only commands this Space sends. Values are stored and returned raw (full sensor resolution, so averages stay exact), but Paulo decided on 2026-12-30 that everything shown or spoken uses one decimal place only — round temperature, humidity, pressure, altitude, dew point and light percentage to one decimal when reporting them to him.",
     request: z.object({}),
     response: statusResponse,
     privileged: [privileged.readSensorState],
@@ -1949,7 +2050,11 @@ export const Actions = {
         .where(eq(schema.liveStatus.id, 1));
       const stale =
         !reading || Date.now() - reading.checkedAt.getTime() > PACE_MS;
-      if (config && stale) {
+      // Only the owner or his agent may trigger the live re-read; other
+      // callers get the stored reading and its real age (the offline
+      // alert's cron identity is not proven, so the status itself is
+      // not locked — phase 2 deliberately not applied).
+      if (config && stale && isOwnerOrAgent(ctx)) {
         try {
           await performRefresh(ctx, false);
         } catch {
@@ -1962,7 +2067,7 @@ export const Actions = {
 
   refreshSensorState: defineAction({
     description:
-      "Reads the sensor board's real retained state (temperature, humidity, pressure, ambient light, display on/off, night mode, online/offline) from MQTTY in the Space backend using the saved esp32-clima credential, stores it with its received time, and reports exactly why if the read fails. Owner only; this read never publishes.",
+      "Reads the sensor board's real retained state (temperature, humidity, pressure, ambient light, display on/off, night mode, online/offline) from MQTTY in the Space backend using the saved esp32-clima credential, stores it with its measurement time (re-reading a retained old reading never makes it fresh — getClimateStatus reports its real age and stale flag), and reports exactly why if the read fails. Owner only; this read never publishes.",
     request: z.object({ force: z.boolean().optional() }),
     response: z.object({
       status: z.enum([
@@ -2139,7 +2244,7 @@ export const Actions = {
 
   getHistory: defineAction({
     description:
-      "Returns Paulo's sensor history for a window (1h, 12h, 24h, 7d, 30d, 1y or 3y; the panel UI offers 1h/12h/24h/7d) with an optional chart resolution in minutes (bucketMinutes; the panel offers 1, 5, 15 and 60 in every window; sensible default per period) and an optional endAtMs (epoch ms) to pan the window into the past — omit it for the live window ending now; the response's isCurrent says which. Two layers: minute samples retained 30 days, hourly aggregates (avg/min/max) retained 3 years; a window starting before the minute layer's horizon is served from the hourly layer with bucketMinutes clamped to at least 60. Returns chart points (bucket averages), the raw sample count in the window, raw min/max/average per metric, when each metric's raw window minimum/maximum happened (extremes), and daily min/max/average per metric (temperature °C, humidity %, pressure hPa, ambient light % from the LDR — lightPct is null in points/stats/extremes/daily recorded before firmware v1.5.0, an honest gap) by America/Sao_Paulo calendar day for every window, derived from the hourly aggregates; the current day is marked partial. Missing minutes/hours/days are real gaps (board offline or read failed) and are never interpolated. Values are raw/full-resolution; when reporting temperature, humidity, pressure or light percentage to Paulo, round to one decimal place (his decision, 2026-12-30).",
+      "Owner or Paulo's own agent only. Returns Paulo's sensor history for a window (1h, 12h, 24h, 7d, 30d, 1y or 3y; the panel UI offers 1h/12h/24h/7d) with an optional chart resolution in minutes (bucketMinutes; the panel offers 1, 5, 15 and 60 in every window; sensible default per period) and an optional endAtMs (epoch ms) to pan the window into the past — omit it for the live window ending now; the response's isCurrent says which. Two layers: minute samples retained 30 days, hourly aggregates (avg/min/max) retained 3 years; a window starting before the minute layer's horizon is served from the hourly layer with bucketMinutes clamped to at least 60. Returns chart points (bucket averages), the raw sample count in the window, raw min/max/average per metric, when each metric's raw window minimum/maximum happened (extremes), and daily min/max/average per metric (temperature °C, humidity %, pressure hPa, ambient light % from the LDR — lightPct is null in points/stats/extremes/daily recorded before firmware v1.5.0, an honest gap) by America/Sao_Paulo calendar day for every window, derived from the hourly aggregates; the current day is marked partial. Missing minutes/hours/days are real gaps (board offline or read failed) and are never interpolated. Values are raw/full-resolution; when reporting temperature, humidity, pressure or light percentage to Paulo, round to one decimal place (his decision, 2026-12-30).",
     request: z.object({
       period: z.enum(["1h", "12h", "24h", "7d", "30d", "1y", "3y"]),
       bucketMinutes: z.number().int().min(1).max(43200).optional(),
@@ -2147,6 +2252,10 @@ export const Actions = {
     }),
     response: historyResponse,
     async handler(ctx, args): Promise<z.infer<typeof historyResponse>> {
+      requireOwnerOrAgent(
+        ctx,
+        "O histórico é só do dono do painel e da Amora dele.",
+      );
       const db = ctx.db<typeof schema>();
       const config = HISTORY_PERIODS[args.period as HistoryPeriod];
       const now = new Date();
@@ -2632,13 +2741,14 @@ export const Actions = {
     },
   }),
 
-  // The background recorder, scheduled every minute. Not owner-gated,
-  // deliberately (same reasoning as the stale re-read in
-  // getClimateStatus): the scheduler runs without an owner identity,
-  // and this grants no new information or capability — it only samples
-  // the same reading the status already returns, bounded to one row per
-  // minute by the unique index and to the reader gate's pacing/backoff
-  // whoever calls it. This recorder never publishes.
+  // The background recorder, scheduled every minute. Open by design,
+  // deliberately: the scheduler runs without an owner identity, so
+  // gating it would stop the history. Residual, accepted and
+  // documented: whoever can call it can trigger a bounded sampling
+  // attempt (one row per minute by the unique index, reader gate
+  // pacing/backoff, freshness traps in recordSampleIfDue) and learns
+  // only sampled/reason and the total sample count — no values, no
+  // history. This recorder never publishes.
   recordHistorySample: defineAction({
     description:
       "Records one history sample (temperature, humidity, pressure and, from firmware v1.5.0, ambient light percentage) for the current minute into the rolling 30-day minute buffer and the current hour's aggregate (retained 3 years), reading the sensor's retained MQTT state in the backend with the saved esp32-clima credential. Scheduled every minute so history accumulates with the panel closed; if the board is offline, the sensor is silent, or the read fails, that minute stays an honest gap and the response says why. Also prunes minute samples older than 30 days and hourly aggregates older than 3 years.",
@@ -2719,7 +2829,9 @@ export const Actions = {
         };
       }
       // Throttled by pacing/lease: the stored state may still be fresh
-      // enough to sample honestly (received seconds ago).
+      // enough to sample honestly. receivedAt is the measurement
+      // instant, so this bound is the same 120s freshness trap
+      // recordSampleIfDue applies to epoch/readingAgeS.
       const [saved] = await db
         .select()
         .from(schema.sensorState)
@@ -2736,7 +2848,7 @@ export const Actions = {
       if (
         board &&
         saved &&
-        Date.now() - saved.receivedAt.getTime() <= 90000 &&
+        Date.now() - saved.receivedAt.getTime() <= SAMPLE_MAX_EPOCH_AGE_S * 1000 &&
         (await recordSampleIfDue(ctx, board, saved.availability, new Date()))
       ) {
         return {

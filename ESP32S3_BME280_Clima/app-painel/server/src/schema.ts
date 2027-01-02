@@ -27,7 +27,12 @@ export const liveConfig = sqliteTable("live_config", {
 // seen alongside it. Payload is the validated, normalized reading JSON
 // (see readingSchema in actions.ts); sensor_ok=false readings are stored
 // too, so the panel can say honestly that the board is up but the sensor
-// did not answer.
+// did not answer. received_at is the instant of the MEASUREMENT, not of
+// the last refresh (audit P1-1, 2027-01-01): re-reading the retained
+// state updates payload/availability but never renews received_at for
+// the same publish, so a hung board's frozen reading ages honestly
+// (see measuredAtMs/storeBoardState in actions.ts). No migration: the
+// column already existed, only its meaning was corrected.
 export const sensorState = sqliteTable("sensor_state", {
   id: integer("id").primaryKey(),
   payload: text("payload").notNull(),

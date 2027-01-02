@@ -216,7 +216,8 @@ function secretsSourceLabel(
 
 function readingAgeLabel(ageS: number): string {
   if (ageS < 90) return `${ageS} s`;
-  return `${Math.round(ageS / 60)} min`;
+  if (ageS < 3600) return `${Math.round(ageS / 60)} min`;
+  return `${Math.floor(ageS / 3600)} h ${Math.floor((ageS % 3600) / 60)} min`;
 }
 
 function uptimeLabel(uptimeS: number | null): string | null {
@@ -1586,13 +1587,19 @@ export function App() {
   const readingStatus = data?.live.readingStatus ?? null;
   const readingMessage = data?.live.readingMessage ?? null;
 
+  // Leitura velha com placa online (auditoria P1-1): o selo não pode
+  // dizer só "online" com valores congelados — âmbar e dito por extenso,
+  // com banner visível fora da Saúde recolhida. Valores nunca escondidos.
+  const sensorStale = sensor?.stale ?? false;
   const statusPill = !configured
     ? { label: "Leitura não configurada", color: "var(--dim)", Icon: KeyRound }
-    : availability === "online"
-      ? { label: "Placa online", color: "var(--ok)", Icon: Wifi }
-      : availability === "offline"
-        ? { label: "Placa offline", color: "var(--danger)", Icon: WifiOff }
-        : { label: "Aguardando a placa", color: "var(--dim)", Icon: Wifi };
+    : availability === "online" && sensorStale
+      ? { label: "Online · leitura velha", color: "var(--accent)", Icon: Wifi }
+      : availability === "online"
+        ? { label: "Placa online", color: "var(--ok)", Icon: Wifi }
+        : availability === "offline"
+          ? { label: "Placa offline", color: "var(--danger)", Icon: WifiOff }
+          : { label: "Aguardando a placa", color: "var(--dim)", Icon: Wifi };
 
   // Exporta os pontos da janela/resolução exibidos em CSV
   // (separador ; e decimal com vírgula, para abrir direto no Excel).
@@ -1786,13 +1793,32 @@ export function App() {
               </section>
             )}
 
+            {/* Leitura velha com placa online: aviso visível, valores
+                continuam na tela como os últimos recebidos. */}
+            {availability === "online" && sensorStale && sensor && (
+              <p
+                role="status"
+                className="mt-5 rounded-xl border bg-[var(--surface)] px-4 py-3 text-sm leading-relaxed"
+                style={{ borderColor: "var(--accent)" }}
+              >
+                Leitura de há{" "}
+                {readingAgeLabel(sensor.reading_age_s ?? 0)} — a placa
+                consta online, mas não publica leitura nova; os valores
+                abaixo são os últimos recebidos.
+              </p>
+            )}
+
             {/* Valores */}
             {hasValues && reading && (
               <>
                 {availability === "offline" && (
                   <p className="mt-5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm">
                     Placa <strong>offline</strong> — última leitura{" "}
-                    {relativeLabel(sensor?.received_at ?? null, now)}.
+                    {relativeLabel(
+                      sensor?.measured_at ?? sensor?.received_at ?? null,
+                      now,
+                    )}
+                    .
                   </p>
                 )}
 
@@ -2171,7 +2197,10 @@ export function App() {
                   <p className="text-sm text-[var(--dim)]">Carregando o histórico…</p>
                 ) : historyQuery.error && !historyQuery.data ? (
                   <p role="alert" className="text-sm text-[var(--danger)]">
-                    Não consegui carregar o histórico agora.
+                    {historyQuery.error instanceof Error &&
+                    historyQuery.error.message
+                      ? historyQuery.error.message
+                      : "Não consegui carregar o histórico agora."}
                   </p>
                 ) : historyQuery.data &&
                   (historyQuery.data.points.length > 0 ||
@@ -2179,7 +2208,10 @@ export function App() {
                   <>
                     {historyQuery.error && (
                       <p role="alert" className="mb-2 text-sm text-[var(--danger)]">
-                        Não consegui atualizar o histórico agora.
+                        {historyQuery.error instanceof Error &&
+                        historyQuery.error.message
+                          ? historyQuery.error.message
+                          : "Não consegui atualizar o histórico agora."}
                       </p>
                     )}
                     <div
@@ -2432,9 +2464,11 @@ export function App() {
                           ],
                           [
                             "Idade da leitura",
-                            reading.readingAgeS !== null
-                              ? readingAgeLabel(reading.readingAgeS)
-                              : null,
+                            sensor?.reading_age_s != null
+                              ? readingAgeLabel(sensor.reading_age_s)
+                              : reading.readingAgeS !== null
+                                ? readingAgeLabel(reading.readingAgeS)
+                                : null,
                           ],
                           [
                             "Credenciais",

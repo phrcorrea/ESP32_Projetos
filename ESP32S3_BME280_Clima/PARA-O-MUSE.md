@@ -31,6 +31,22 @@ Painel do Clima ESP32 (Espaço no Muse, código em app-painel/)
 - No painel, a credencial fica só no servidor do Espaço (configuração
   viva do dono), nunca em código, nunca exibida. Não compartilhe um
   painel que guarda credencial que comanda a placa.
+
+**Não compartilhe este Espaço.** O histórico (`getHistory`,
+`exportHistoryPage`), os diagnósticos da placa e o disparo de
+leitura ao vivo são só do dono e do agente dele; quem não é dono
+recebe no status apenas a leitura atual e o frescor dela
+(`measured_at`/`reading_age_s`/`stale` — leitura velha com placa
+online aparece com selo âmbar "Online · leitura velha" e aviso
+visível, sem esconder os valores), sem histórico, diagnósticos,
+usuário da credencial ou mensagem do leitor. Residual aceito: a
+leitura atual continua visível a quem recebe o status, e
+`recordHistorySample` é aberto por desenho (o agendador de
+1/minuto não tem identidade de dono; ele só tenta gravar a
+amostra do minuto, com as travas de frescor, e devolve
+gravou/motivo/contagem — nenhum valor nem histórico). Cópias
+públicas antigas do painel não têm essas travas: nelas, histórico
+e status eram legíveis por qualquer chamador.
 - Nunca peça senha, token ou código pela conversa. Sem caminho seguro
   (cofre/página segura), diga o limite de frente.
 
